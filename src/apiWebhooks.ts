@@ -1,10 +1,12 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
+import { createHash } from "node:crypto"
 import { ApiError, type ApiRequestContext } from "./apiCore.js"
 import type { AuthFailureLimiter } from "./apiRateLimit.js"
 import type { NoticeStore } from "./appNotices.js"
 import { redactSecrets } from "./ccswitch.js"
 import { callEngine, resolveOpencodeModel, type EngineCallDeps } from "./engineCall.js"
 import type { Logger } from "./logger.js"
+import { activeFreezeController } from "./freeze.js"
 import { findModel, resolveModelKey } from "./models.js"
 import type { SessionStore } from "./store.js"
 import {
@@ -84,6 +86,10 @@ export function executeWebhook(
     const prompt = renderWebhookPrompt(hook, eventName, payloadText)
     const silentToken = hook.silentToken?.trim() || DEFAULT_SILENT_TOKEN
 
+    const controller = new AbortController()
+    const offFreeze = activeFreezeController()?.onFreeze((status) => {
+      if (status.active) controller.abort()
+    })
     try {
       const model = engine === "opencode" ? resolveWebhookOpencodeModel(deps.store, key, hook.model) : undefined
       const reply = await callEngine(deps.engineDeps, {
@@ -92,6 +98,7 @@ export function executeWebhook(
         text: prompt,
         model,
         cliModel: engine === "opencode" ? undefined : hook.model,
+        signal: controller.signal,
       })
       const trimmed = reply.trim()
       if (!trimmed || trimmed === silentToken || trimmed.includes(silentToken)) {
@@ -113,6 +120,8 @@ export function executeWebhook(
       deps.notices?.push({ kind: "system", text: notice })
       await deps.notifyOwner?.(notice).catch(() => {})
       return { status: "failed", text: detail }
+    } finally {
+      offFreeze?.()
     }
   })
 }
@@ -151,6 +160,11 @@ export async function handleInboundWebhookTrigger(
   hookId: string,
   clientIp: string,
 ): Promise<void> {
+  const freeze = activeFreezeController()
+  if (freeze?.isFrozen) {
+    deps.json(res, 409, { error: `系统已全局冻结（${freeze.status.reason ?? "应急冻结"}），Webhook 未受理` })
+    return
+  }
   const limit = deps.authLimit.check(clientIp)
   if (!limit.allowed) {
     deps.json(res, 429, { error: `鉴权失败过多，请在 ${limit.retryAfterSec} 秒后重试` }, { "retry-after": String(limit.retryAfterSec) })
@@ -189,6 +203,19 @@ export async function handleInboundWebhookTrigger(
 
   if ((hookQueues.get(hook.id)?.pending ?? 0) >= MAX_PENDING_PER_HOOK) {
     deps.json(res, 429, { error: `Webhook「${hook.name}」待处理事件过多，请稍后重试` })
+    return
+  }
+
+  const deliveryHeader =
+    req.headers["x-github-delivery"] ??
+    req.headers["x-gitlab-event-uuid"] ??
+    req.headers["x-webhook-id"]
+  const delivery = Array.isArray(deliveryHeader) ? deliveryHeader[0] : deliveryHeader
+  const eventKey = typeof delivery === "string" && delivery.trim()
+    ? delivery.trim().slice(0, 200)
+    : createHash("sha256").update(rawBody).digest("hex")
+  if (!deps.webhooks.claimEvent(hook.id, eventKey)) {
+    deps.json(res, 200, { ok: true, duplicate: true, hookId: hook.id, event: eventName, message: "重复事件已忽略" })
     return
   }
 

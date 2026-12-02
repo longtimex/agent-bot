@@ -5,14 +5,21 @@ import { escapeMarkdown } from "./messages.js"
 import { carriesInlineSecret } from "./telegramSecretInput.js"
 import type { Job } from "./telegram.js"
 
-/** What survives a restart: the job minus in-memory handles (generation, id, callbacks). */
-export type StoredJob = Pick<Job, "key" | "text" | "chatId" | "userId" | "attachments" | "engine" | "model" | "cliModel" | "retryOf">
+/** What survives a restart: the job minus generation/callbacks; the id keys the resumed run. */
+export type StoredJob = Pick<Job, "id" | "key" | "text" | "chatId" | "userId" | "attachments" | "engine" | "model" | "cliModel" | "retryOf" | "dryRun"> & {
+  resumeText?: string
+  pausedAt?: number
+  checkpoint?: Job["checkpoint"]
+  resumeCount?: number
+}
 
 export interface QueueRecoveryHost {
   enqueue: (job: StoredJob) => void
   send: (chatId: number, text: string) => Promise<unknown>
   /** Makes /retry replay an interrupted task. */
   remember: (key: string, prompt: { text: string; attachments?: AttachmentDescriptor[] }) => void
+  /** Restores a paused task from the previous process into the in-memory resume map. */
+  restorePaused?: (job: StoredJob) => void
 }
 
 const EXCERPT = 40
@@ -33,6 +40,7 @@ export class TelegramJobJournal {
     // A command with a key in it (/cc provider add … key=…) must never be written to disk
     if (carriesInlineSecret(job.text)) return
     this.#journal.track(job.id, {
+      id: job.id,
       key: job.key,
       text: job.text,
       chatId: job.chatId,
@@ -42,6 +50,11 @@ export class TelegramJobJournal {
       ...(job.model ? { model: job.model } : {}),
       ...(job.cliModel ? { cliModel: job.cliModel } : {}),
       ...(job.retryOf ? { retryOf: job.retryOf } : {}),
+      ...(job.dryRun ? { dryRun: true } : {}),
+      ...(job.resumeText ? { resumeText: job.resumeText } : {}),
+      ...(job.pausedAt ? { pausedAt: job.pausedAt } : {}),
+      ...(job.checkpoint ? { checkpoint: job.checkpoint } : {}),
+      ...(job.resumeCount ? { resumeCount: job.resumeCount } : {}),
     })
   }
 
@@ -50,7 +63,33 @@ export class TelegramJobJournal {
   }
 
   finished(job: Job): void {
-    if (job.id) this.#journal.finished(job.id)
+    if (!job.id || job.scheduled || job.onOutcome) return
+    if (job.paused) {
+      this.#journal.checkpoint(job.id, {
+        id: job.id,
+        key: job.key,
+        text: job.text,
+        chatId: job.chatId,
+        userId: job.userId,
+        ...(job.attachments?.length ? { attachments: job.attachments } : {}),
+        ...(job.engine ? { engine: job.engine } : {}),
+        ...(job.model ? { model: job.model } : {}),
+        ...(job.cliModel ? { cliModel: job.cliModel } : {}),
+        ...(job.retryOf ? { retryOf: job.retryOf } : {}),
+        ...(job.dryRun ? { dryRun: true } : {}),
+        ...(job.resumeText ? { resumeText: job.resumeText } : {}),
+        ...(job.pausedAt ? { pausedAt: job.pausedAt } : {}),
+        ...(job.checkpoint ? { checkpoint: job.checkpoint } : {}),
+        ...(job.resumeCount ? { resumeCount: job.resumeCount } : {}),
+      }, job.pausedAt ?? Date.now())
+      return
+    }
+    this.#journal.finished(job.id)
+  }
+
+  /** Cancels a paused checkpoint as /stop does. */
+  dropPaused(key: string): void {
+    this.#journal.dropPaused((job) => job.key === key)
   }
 
   dropQueued(key: string): void {
@@ -64,6 +103,11 @@ export class TelegramJobJournal {
     match?: (job: StoredJob) => boolean,
   ): Promise<void> {
     const plan = this.#journal.peekRecovery(now, RESUME_MAX_AGE_MS, match)
+    for (const entry of plan.paused) {
+      host.restorePaused?.({ ...entry.payload, id: entry.payload.id ?? entry.id })
+      this.#journal.checkpoint(entry.id, entry.payload, entry.payload.pausedAt ?? entry.queuedAt)
+      this.#journal.completeRecovery([entry.id])
+    }
     const chats = new Map<
       number,
       { resume: StoredJob[]; interrupted: StoredJob[]; expired: StoredJob[]; ids: string[] }
@@ -85,7 +129,7 @@ export class TelegramJobJournal {
     each(plan.expired, "expired")
     if (chats.size === 0) return
     this.#log.info(
-      `queue journal: ${plan.resume.length} resumed, ${plan.interrupted.length} interrupted, ${plan.expired.length} expired`,
+      `queue journal: ${plan.resume.length} resumed, ${plan.paused.length} paused, ${plan.interrupted.length} interrupted, ${plan.expired.length} expired`,
     )
 
     for (const [chatId, found] of chats) {

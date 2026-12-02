@@ -37,7 +37,7 @@ object TaskNotifier {
 
     @SuppressLint("MissingPermission")
     fun taskSettled(context: Context, task: Task) {
-        if (!allowed(context)) return
+        if (!allowed(context) || task.isPaused) return
         ensureChannel(context)
         val title = when (task.status) {
             "done" -> "任务完成"

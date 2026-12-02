@@ -8,7 +8,7 @@ import { ApiTaskManager } from "../src/apiTasks.js"
 import { freezeJobJournals, JobJournal, planRecovery, RESUME_MAX_AGE_MS, type JournalEntry } from "../src/jobJournal.js"
 import { SessionStore } from "../src/store.js"
 import type { Job } from "../src/telegram.js"
-import { handleQueueButton, recoveryNotice, TelegramJobJournal, type StoredJob } from "../src/telegramJobQueue.js"
+import { handleQueueButton, recoveryNotice, TelegramJobJournal, type QueueRecoveryHost, type StoredJob } from "../src/telegramJobQueue.js"
 
 const log = { debug() {}, info() {}, warn() {}, error() {} }
 const tmp = (): string => mkdtempSync(join(tmpdir(), "job-journal-"))
@@ -151,6 +151,7 @@ test("App records come back under their old ids with the reason they ended", () 
   const { resume, ended, summary } = recoveredTasks(
     {
       resume: [{ id: "t1", state: "queued", queuedAt: 1, payload: payload("t1") }],
+      paused: [],
       interrupted: [{ id: "t2", state: "running", queuedAt: 1, payload: payload("t2") }],
       expired: [{ id: "t3", state: "queued", queuedAt: 1, payload: payload("t3") }],
     },
@@ -162,7 +163,7 @@ test("App records come back under their old ids with the reason they ended", () 
     ["t3", "cancelled", "TASK_CANCELLED", 99],
   ])
   assert.match(ended[0]!.error ?? "", /重试/)
-  assert.equal(summary, "1 resumed, 1 interrupted, 1 expired")
+  assert.equal(summary, "1 resumed, 0 paused, 1 interrupted, 1 expired")
 })
 
 test("the App task manager resumes a queued task after a restart and the App can still find it", async () => {
@@ -217,4 +218,70 @@ test("the App task manager resumes a queued task after a restart and the App can
   }
   assert.ok(resumed.status === "done" || resumed.status === "failed", `the resumed task ran (${resumed.status})`)
   assert.deepEqual(stored(join(dir, "app-queued-tasks.json")), [], "a settled task leaves the journal")
+})
+test("planRecovery keeps paused entries separate from interrupted and queued work", () => {
+  const entries = [
+    { id: "q", state: "queued" as const, queuedAt: 1, payload: "q" },
+    { id: "p", state: "paused" as const, queuedAt: 2, payload: "p" },
+    { id: "r", state: "running" as const, queuedAt: 3, payload: "r" },
+  ]
+  const plan = planRecovery(entries, 4)
+  assert.deepEqual(plan.paused.map((entry) => entry.id), ["p"])
+  assert.deepEqual(plan.resume.map((entry) => entry.id), ["q"])
+  assert.deepEqual(plan.interrupted.map((entry) => entry.id), ["r"])
+})
+
+test("paused scheduled Telegram jobs are not resurrected after restart", () => {
+  const path = join(tmp(), "queued-jobs.json")
+  const journal = new TelegramJobJournal(path, log)
+  const scheduled = job("s1", "定时任务", {
+    scheduled: true,
+    paused: true,
+    pausedAt: 1,
+    checkpoint: { pausedAt: 1, reason: "全局冻结", progress: "已触发" },
+  })
+  journal.track(scheduled)
+  journal.finished(scheduled)
+  assert.equal(new JobJournal<StoredJob>(path, log).takeRecovery().paused.length, 0)
+})
+test("Telegram paused checkpoints survive restart but do not revive after resume", async () => {
+  const path = join(tmp(), "queued-jobs.json")
+  const paused = job("p1", "长任务", {
+    paused: true,
+    pausedAt: 1_000,
+    checkpoint: { pausedAt: 1_000, reason: "用户暂停", progress: "已完成一半" },
+    resumeText: "从检查点继续",
+  })
+  const first = new TelegramJobJournal(path, log)
+  first.track(paused)
+  first.finished(paused)
+
+  const restore = (seen: StoredJob[]): QueueRecoveryHost => ({
+    enqueue: () => {},
+    send: async () => undefined,
+    remember: () => {},
+    restorePaused: (stored) => seen.push(stored),
+  })
+
+  const restoredFirst: StoredJob[] = []
+  await new TelegramJobJournal(path, log).recover(restore(restoredFirst))
+  assert.equal(restoredFirst.length, 1, "the first restart restores the paused job")
+  assert.equal(restoredFirst[0]?.checkpoint?.progress, "已完成一半")
+
+  const restoredSecond: StoredJob[] = []
+  await new TelegramJobJournal(path, log).recover(restore(restoredSecond))
+  assert.equal(restoredSecond.length, 1, "a paused job must survive another restart")
+
+  const third = new TelegramJobJournal(path, log)
+  const restoredThird: StoredJob[] = []
+  await third.recover(restore(restoredThird))
+  assert.equal(restoredThird.length, 1)
+  assert.equal(restoredThird[0]?.id, "p1", "the resumed queue entry keeps the journal id")
+  const resumed = job(restoredThird[0]!.id!, "继续执行")
+  third.track(resumed)
+  third.finished(resumed)
+
+  const restoredAfterResume: StoredJob[] = []
+  await new TelegramJobJournal(path, log).recover(restore(restoredAfterResume))
+  assert.equal(restoredAfterResume.length, 0, "a completed resume must clear the old paused checkpoint")
 })

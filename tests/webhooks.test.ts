@@ -52,6 +52,9 @@ test("WebhookStore persists CRUD, toggle, and run statistics", () => {
     assert.ok(created.secret.startsWith("whsec_"))
     assert.equal(created.enabled, true)
 
+    assert.equal(store.claimEvent(created.id, "delivery-1", 1_000), true)
+    assert.equal(store.claimEvent(created.id, "delivery-1", 2_000), false)
+
     store.recordRun(created.id, "ok", "发现 1 个错误")
     const toggled = store.toggle(created.id)
     assert.equal(toggled?.enabled, false)
@@ -62,6 +65,8 @@ test("WebhookStore persists CRUD, toggle, and run statistics", () => {
     assert.equal(fetched.triggerCount, 1)
     assert.equal(fetched.lastStatus, "ok")
     assert.equal(fetched.enabled, false)
+    assert.equal(reloaded.claimEvent(created.id, "delivery-1", 3_000), false, "the replay cache survives restart")
+    assert.equal(reloaded.claimEvent(created.id, "delivery-2", 3_000), true)
 
     const removed = reloaded.remove(created.id)
     assert.equal(removed?.id, created.id)

@@ -2,10 +2,13 @@ import { ApiError } from "./apiCore.js"
 import type { ApiTask, ApiTaskView } from "./apiTaskTypes.js"
 import { secretContinuationPrompt } from "./secretRequests.js"
 import { activeSecretVault, secretValueProblem } from "./secretVault.js"
+import { maskTaskSecrets } from "./taskSecrets.js"
 
 export interface SecretTaskHost {
-  submit: (text: string, engine?: string, model?: string) => Promise<ApiTask>
+  submit: (text: string, engine?: string, model?: string, mode?: ApiTask["mode"]) => Promise<ApiTask>
   view: (task: ApiTask) => ApiTaskView
+  /** Persist masked checkpoint fields after a secret becomes available. */
+  maskTask?: (task: ApiTask) => void
 }
 
 /**
@@ -29,6 +32,8 @@ export async function provideTaskSecret(
   if (problem) throw new ApiError(400, problem)
   try {
     vault.set(task.key, name, value, request.purpose)
+    maskTaskSecrets(task)
+    host.maskTask?.(task)
   } catch (err) {
     throw new ApiError(400, err instanceof Error ? err.message : String(err))
   }
@@ -41,6 +46,7 @@ export async function provideTaskSecret(
       secretContinuationPrompt(requests.map((item) => item.name), vault.dirFor(task.key)),
       task.autoEngine ? undefined : task.engine,
       task.autoEngine ? undefined : task.model,
+      task.mode ?? "run",
     )
     return { remaining, task: host.view(next) }
   } catch (err) {

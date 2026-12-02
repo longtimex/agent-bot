@@ -2252,3 +2252,42 @@ test("fetchRemoteMedia follows redirects within limits and refuses private hops"
     }
   }
 })
+
+test("only the configured Telegram owner can freeze or unfreeze", async () => {
+  const h = await createHarness(["7", "8"])
+  try {
+    await h.send("/freeze 非 owner", 8)
+    assert.match(h.lastText(), /只有 Bot owner/)
+    await h.send("/unfreeze", 8)
+    assert.match(h.lastText(), /只有 Bot owner/)
+  } finally {
+    await h.close()
+  }
+})
+test("Telegram pause wins over an engine that returns after abort", async () => {
+  let startedResolve!: () => void
+  const started = new Promise<void>((resolve) => { startedResolve = resolve })
+  const fake = {
+    async createSession(): Promise<string> { return "ses_pause_race" },
+    async health(): Promise<boolean> { return true },
+    async inputCapabilities(): Promise<undefined> { return undefined },
+    subscribeSession(): () => void { return () => {} },
+    async abortSession(): Promise<void> {},
+    async prompt(): Promise<string> {
+      startedResolve()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      return "迟到的旧回复"
+    },
+  } as unknown as Opencode
+  const h = await createHarness(["7"], { oc: fake })
+  try {
+    await h.send("执行会忽略中止的慢任务")
+    await started
+    await h.send("/pause")
+    await h.waitFor(() => h.texts().some((text) => /已保存检查点/.test(text)))
+    assert.ok(!h.texts().some((text) => text.includes("迟到的旧回复")), "stale reply must not be sent")
+    assert.ok(h.texts().some((text) => /正在暂停并保存检查点/.test(text)))
+  } finally {
+    await h.close()
+  }
+})

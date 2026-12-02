@@ -324,6 +324,34 @@ async function runContract(encKey?: Buffer): Promise<string[]> {
       await call({ name: "stopTasks → POST /stop", method: "POST", path: "/stop" })
       await call({ name: "clearQueue → POST /queue/clear", method: "POST", path: "/queue/clear" })
 
+      // ---- server-side browser viewer ----
+      const browserStarted = await call({
+        name: "startBrowser → POST /browser",
+        method: "POST",
+        path: "/browser",
+        body: { url: "https://example.com/", control: "user", profile: "default" },
+        model: "BrowserSession",
+        at: "browser",
+      })
+      const browserId = String(view(browserStarted ?? {}, "browser").id)
+      await call({ name: "currentBrowser → GET /browser", method: "GET", path: "/browser" })
+      await call({ name: "navigateBrowser → POST /browser/:id/navigate", method: "POST", path: `/browser/${browserId}/navigate`, body: { url: "https://example.com/next", control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "saveBrowserProfile → POST /browser/:id/profile", method: "POST", path: `/browser/${browserId}/profile`, body: { name: "default", control: "user" }, model: "BrowserProfileSaveResult" })
+      await call({ name: "browserProfiles → GET /browser/profiles", method: "GET", path: "/browser/profiles", model: "BrowserProfileInfo", at: "profiles[]" })
+      await call({ name: "browserSnapshot → GET /browser/:id/snapshot", method: "GET", path: `/browser/${browserId}/snapshot`, model: "BrowserPageSnapshot", at: "snapshot" })
+      await call({ name: "clickBrowser → POST /browser/:id/input", method: "POST", path: `/browser/${browserId}/input`, body: { type: "click", x: 10, y: 20, button: "left", control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "clickBrowserElement → POST /browser/:id/input", method: "POST", path: `/browser/${browserId}/input`, body: { type: "click_ref", index: 2, button: "left", control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "fillBrowserElement → POST /browser/:id/input", method: "POST", path: `/browser/${browserId}/input`, body: { type: "fill_ref", index: 1, text: "hello", submit: false, control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "browserTabAction(new) → POST /browser/:id/tabs", method: "POST", path: `/browser/${browserId}/tabs`, body: { action: "new", url: "https://example.com/tab2", control: "user" }, model: "BrowserTabResult" })
+      await call({ name: "browserTabAction(select) → POST /browser/:id/tabs", method: "POST", path: `/browser/${browserId}/tabs`, body: { action: "select", index: 0, control: "user" }, model: "BrowserTabResult" })
+      await call({ name: "browserTabAction(close) → POST /browser/:id/tabs", method: "POST", path: `/browser/${browserId}/tabs`, body: { action: "close", index: 1, control: "user" }, model: "BrowserTabResult" })
+      await call({ name: "claimBrowserControl → POST /browser/:id/control", method: "POST", path: `/browser/${browserId}/control`, body: { control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "setBrowserFrameRate → POST /browser/:id/frame-rate", method: "POST", path: `/browser/${browserId}/frame-rate`, body: { fps: 10 }, model: "BrowserSession", at: "browser" })
+      await call({ name: "browserBack → POST /browser/:id/back", method: "POST", path: `/browser/${browserId}/back`, body: { control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "browserForward → POST /browser/:id/forward", method: "POST", path: `/browser/${browserId}/forward`, body: { control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "browserReload → POST /browser/:id/reload", method: "POST", path: `/browser/${browserId}/reload`, body: { control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "closeBrowser → POST /browser/:id/close", method: "POST", path: `/browser/${browserId}/close` })
+      await call({ name: "deleteBrowserProfile → DELETE /browser/profiles/:name", method: "DELETE", path: "/browser/profiles/default" })
       // ---- rows the list endpoints need before they can be decoded ----
       await call({ name: "addReminder → POST /reminders", method: "POST", path: "/reminders", body: { text: "每天 09:00 喝水" }, model: "Reminder", at: "reminder" })
       const oneOff = await call({
@@ -375,6 +403,7 @@ async function runContract(encKey?: Buffer): Promise<string[]> {
         { name: "health → GET /health", method: "GET", path: "/health", model: "Health" },
         { name: "session → GET /session", method: "GET", path: "/session", model: "Session" },
         { name: "status → GET /status", method: "GET", path: "/status", model: "Status" },
+        { name: "freeze → GET /freeze", method: "GET", path: "/freeze", model: "FreezeStatus", at: "freeze" },
         { name: "info → GET /info", method: "GET", path: "/info", model: "ServerInfo" },
         { name: "help → GET /help", method: "GET", path: "/help", model: "HelpView" },
         { name: "peers → GET /peers", method: "GET", path: "/peers", model: "Peer", at: "peers[]" },
@@ -760,8 +789,14 @@ test("a paired App gets the same contract back encrypted on every JSON call", as
  * parsed item of a nested list.
  */
 test("every request field the App sends is read by the server", () => {
-  const clientPath = "android/app/src/main/java/com/agentbot/app/data/ApiClient.kt"
+  const dataDir = "android/app/src/main/java/com/agentbot/app/data"
+  const clientPath = `${dataDir}/ApiClient.kt`
   assert.ok(existsSync(clientPath), `${clientPath} is missing, so App requests cannot be checked`)
+  const clientSource = readdirSync(dataDir)
+    .filter((name) => /^ApiClient\w*\.kt$/.test(name))
+    .sort()
+    .map((name) => readFileSync(join(dataDir, name), "utf8"))
+    .join("\n")
   const server = readdirSync("src")
     .filter((file) => file.endsWith(".ts"))
     .map((file) => readFileSync(join("src", file), "utf8"))
@@ -787,8 +822,8 @@ test("every request field the App sends is read by the server", () => {
     fn = ""
   }
 
-  for (const line of readFileSync(clientPath, "utf8").split("\n")) {
-    const fun = /suspend fun (\w+)/.exec(line)
+  for (const line of clientSource.split("\n")) {
+    const fun = /suspend fun (?:ApiClient\.)?(\w+)/.exec(line)
     if (fun) {
       flush()
       fn = fun[1]!

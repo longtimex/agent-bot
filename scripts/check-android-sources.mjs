@@ -258,7 +258,7 @@ function main(argv) {
  */
 export function serverErrorMapping(path, source) {
   const normalized = path.replace(/\\/g, "/")
-  if (!normalized.endsWith("/data/ApiClient.kt")) return []
+  if (!/\/data\/ApiClient\w*\.kt$/.test(normalized)) return []
   const problems = []
   let maps401 = false
   for (const [index, line] of source.split("\n").entries()) {
@@ -267,7 +267,9 @@ export function serverErrorMapping(path, source) {
     }
     if (/code == 401/.test(line) && /UNAUTHORIZED_HINT/.test(line)) maps401 = true
   }
-  if (!maps401) problems.push(`${path}: HTTP 401 has to be mapped to UNAUTHORIZED_HINT`)
+  if (normalized.endsWith("/data/ApiClient.kt") && !maps401) {
+    problems.push(`${path}: HTTP 401 has to be mapped to UNAUTHORIZED_HINT`)
+  }
   return problems
 }
 

@@ -1,10 +1,14 @@
 import type { ResolvedModel } from "./engineCall.js"
 import type { MediaKind } from "./media.js"
 import type { SavedAttachment } from "./attachments.js"
+import type { TaskCheckpoint, TaskMode } from "./taskControl.js"
+import type { WorkspaceSnapshot } from "./workspaceChanges.js"
 
 export interface ApiTaskView {
   id: string
-  status: "queued" | "running" | "done" | "failed" | "cancelled"
+  status: "queued" | "running" | "paused" | "done" | "failed" | "cancelled"
+  /** "run" performs the task; "dry-run" is a read-only OpenCode preview. */
+  mode?: TaskMode
   text: string
   engine: string
   model?: string
@@ -19,6 +23,11 @@ export interface ApiTaskView {
   engineNote?: string
   createdAt: number
   startedAt?: number
+  pausedAt?: number
+  /** A paused task can be resumed from this checkpoint; it is not a precise tool-call cursor. */
+  canResume?: boolean
+  checkpoint?: TaskCheckpoint
+  resumeCount?: number
   finishedAt?: number
   /** Attachments ride along on submit; only the count is echoed back. */
   attachmentCount?: number
@@ -41,6 +50,9 @@ export type ApiTaskErrorCode =
   | "MODEL_UNAVAILABLE"
   | "TASK_TIMEOUT"
   | "TASK_CANCELLED"
+  | "SYSTEM_FROZEN"
+  | "DRY_RUN_UNSUPPORTED"
+  | "DRY_RUN_NOT_READ_ONLY"
   | "ATTACHMENT_FAILED"
   | "UNKNOWN"
 
@@ -62,7 +74,7 @@ export interface ApiTaskMedia {
   target: string
 }
 
-export interface ApiTask extends Omit<ApiTaskView, "media"> {
+export interface ApiTask extends Omit<ApiTaskView, "media" | "canResume"> {
   key: string
   controller?: AbortController
   /** True only when neither the request nor the session stored an engine choice. */
@@ -72,6 +84,14 @@ export interface ApiTask extends Omit<ApiTaskView, "media"> {
   media?: ApiTaskMedia[]
   /** OpenCode pin resolved from `model` at submit; CLI engines use `model` directly. */
   modelRef?: ResolvedModel
+  /** Runtime-only request flags: a controller abort means pause, not stop. */
+  pauseRequested?: boolean
+  /** Monotonic execution owner; pause invalidates the old run before resuming. */
+  runGeneration?: number
+  /** The continuation prompt used by the next run; the original text stays untouched for retry/audit. */
+  resumeText?: string
+  /** Snapshot captured by engineCall so a pause can summarize partial workspace changes. */
+  workspaceSnapshot?: WorkspaceSnapshot
 }
 
 export interface ApiAttachment {

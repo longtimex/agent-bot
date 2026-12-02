@@ -26,6 +26,9 @@ import { AgentProviderStore } from "./agentProviders.js"
 import { resolveDefaultEngine } from "./engineDefault.js"
 import { EngineHealthMonitor } from "./engineHealth.js"
 import { freezeJobJournals } from "./jobJournal.js"
+import { configureFreezeController, FreezeController } from "./freeze.js"
+import { configureBrowserCliBridge } from "./browserCliHint.js"
+import { flushAllPendingWritesSync } from "./jsonStore.js"
 import { configureSecretVault, SecretVault } from "./secretVault.js"
 import { SessionStore } from "./store.js"
 import { TelegramBridge } from "./telegram.js"
@@ -111,9 +114,11 @@ async function main(): Promise<void> {
     cfg.stt?.apiKey,
     cfg.api.token,
   )
-  // Until the bridge exists the configured zone is the live one; it takes over below
-  configureFileClock(() => cfg.reminderTimezone)
   const log = createLogger(cfg.logLevel)
+  // Until the bridge exists the configured zone is the live one; it takes over below
+  const freeze = new FreezeController(resolve(cfg.dataDir, "freeze.json"), log)
+  configureFreezeController(freeze)
+  configureFileClock(() => cfg.reminderTimezone)
   mkdirSync(cfg.dataDir, { recursive: true })
   // Reply artifacts and inbound files can carry private chats or configs. The startup
   // directories must not inherit a permissive host umask, and `mode` alone does not
@@ -369,11 +374,18 @@ async function main(): Promise<void> {
           ownerUserId: () => tgBridge.ownerUserId,
           channel: feishuConnection?.resolver,
           version: appVersion(),
+          freeze,
         },
         apiToken,
         encKey,
       )
       await apiServer.start()
+      configureBrowserCliBridge({
+        projectDir: process.cwd(),
+        dataDir: cfg.dataDir,
+        apiUrl: () => apiServer?.browserAgentEndpoint,
+        token: () => apiServer?.browserAgentToken,
+      })
     } catch (err) {
       apiServer = undefined
       apiError = (err as Error).message
@@ -398,9 +410,11 @@ async function main(): Promise<void> {
     tgBridge.approvalManager.rejectAll()
     await feishu?.stop()
     await agents.dispose(1_000).catch(() => {})
+    configureBrowserCliBridge(undefined)
     proxies.dispose()
     if (apiServer) await apiServer.stop().catch(() => {})
     await tgBridge.stop().catch(() => {})
+    flushAllPendingWritesSync()
     releaseLock()
     setTimeout(() => process.exit(code), 100).unref()
   }

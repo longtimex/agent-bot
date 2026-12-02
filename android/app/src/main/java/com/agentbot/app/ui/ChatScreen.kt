@@ -72,7 +72,10 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Science
+import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
@@ -253,6 +256,10 @@ fun ChatScreen(vm: AppViewModel, onOpenDrawer: () -> Unit) {
             onSuggestion = { suggestion -> vm.updateDraft(suggestion) },
         )
 
+        if (vm.freezeState.active) {
+            FreezeBanner(vm)
+        }
+
         if (searching) {
             ChatSearchBar(
                 query = query,
@@ -402,6 +409,16 @@ private fun ChatTopBar(
                     )
                     HorizontalDivider()
                     DropdownMenuItem(
+                        text = { Text(if (vm.freezeState.active) "解除全局冻结" else "应急冻结") },
+                        leadingIcon = {
+                            Icon(Icons.Filled.AcUnit, contentDescription = null, modifier = Modifier.size(18.dp))
+                        },
+                        onClick = {
+                            menuOpen = false
+                            vm.setFrozen(!vm.freezeState.active, if (vm.freezeState.active) null else "Android 应急冻结")
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("运行状态") },
                         leadingIcon = {
                             Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -439,6 +456,28 @@ private fun ChatTopBar(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FreezeBanner(vm: AppViewModel) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.92f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.AcUnit, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
+            Text(
+                "全局冻结：${vm.freezeState.reason ?: "应急冻结"}",
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.weight(1f).padding(start = 8.dp),
+            )
+            QuietButton(text = "解除", onClick = { vm.setFrozen(false) })
         }
     }
 }
@@ -942,6 +981,9 @@ private fun AssistantBubble(vm: AppViewModel, message: ChatMessage, onRetry: (()
                     style = MaterialTheme.typography.labelLarge,
                     color = TextSecondary,
                 )
+                if (message.dryRun) {
+                    StatusPill("演练", tone = StatusTone.Warning, modifier = Modifier.padding(start = 6.dp))
+                }
                 when (status) {
                     "failed" -> StatusPill(
                         "失败",
@@ -950,6 +992,11 @@ private fun AssistantBubble(vm: AppViewModel, message: ChatMessage, onRetry: (()
                     )
                     "cancelled" -> StatusPill(
                         "已停止",
+                        tone = StatusTone.Warning,
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
+                    "paused" -> StatusPill(
+                        "已暂停",
                         tone = StatusTone.Warning,
                         modifier = Modifier.padding(start = 6.dp),
                     )
@@ -965,6 +1012,11 @@ private fun AssistantBubble(vm: AppViewModel, message: ChatMessage, onRetry: (()
                         Column {
                             when {
                                 status == "queued" || status == "running" -> RunningLine(vm, message)
+                                status == "paused" -> Column {
+                                    Text("已保存检查点，等待继续", color = TextSecondary, style = MaterialTheme.typography.bodyMedium)
+                                    val detail = message.partial ?: message.progress
+                                    if (!detail.isNullOrBlank()) Text(detail, color = TextSecondary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp))
+                                }
                                 status == "failed" -> {
                                     Text(
                                         message.text.ifEmpty { "任务失败" },
@@ -1072,6 +1124,28 @@ private fun AssistantBubble(vm: AppViewModel, message: ChatMessage, onRetry: (()
                             modifier = Modifier.padding(start = 3.dp),
                         )
                     }
+                }
+                if (message.taskId != null && status == "running") {
+                    QuietButton(
+                        text = "暂停",
+                        icon = Icons.Filled.Pause,
+                        onClick = { vm.pauseTask(message.taskId) },
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
+                }
+                if (message.taskId != null && status == "paused") {
+                    QuietButton(
+                        text = "继续",
+                        icon = Icons.Filled.PlayArrow,
+                        onClick = { vm.resumeTask(message.taskId) },
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
+                    QuietButton(
+                        text = "停止",
+                        icon = Icons.Filled.Stop,
+                        onClick = { vm.stopTask(message.taskId) },
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
                 }
                 if (onRetry != null && (status == "failed" || status == "cancelled")) {
                     QuietButton(
@@ -1982,6 +2056,13 @@ private fun ChatInputBar(
                             }
                         }
                         ComposerIconButton(
+                            icon = Icons.Filled.Science,
+                            label = "只读演练",
+                            selected = vm.dryRunNext,
+                            enabled = !recording,
+                            onClick = { vm.toggleDryRun() },
+                        )
+                        ComposerIconButton(
                             icon = Icons.Filled.Tune,
                             label = "本条指定引擎",
                             selected = vm.oneOffEngine != null,
@@ -1990,6 +2071,14 @@ private fun ChatInputBar(
                         )
                         Spacer(modifier = Modifier.weight(1f))
                         if (running && !recording) {
+                            ComposerActionButton(
+                                icon = Icons.Filled.Pause,
+                                label = "暂停当前任务",
+                                background = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                content = TextSecondary,
+                                onClick = { vm.pauseCurrent() },
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
                             ComposerActionButton(
                                 icon = Icons.Filled.Stop,
                                 label = "停止当前任务",

@@ -12,6 +12,8 @@ export const HELP = `🤖 *AI 私人助手 · 功能菜单*
 • \`/usage\` 使用统计 · \`/budget\` 费用预算 · \`/report\` 每日报告 · \`/history\` 任务历史 · \`/export\` 导出历史
 
 *任务与提醒*
+• \`pause\` / \`resume\` 暂停并继续任务 · \`dryrun\` 只读演练 · \`freeze\` / \`unfreeze\` 全局冻结
+• \`browser\`（Android App）服务端浏览器实时操作
 • \`/schedule\` 定时 AI 任务 · \`/hooks\` Webhook 事件触发器 · \`/reminders\` 待触发提醒
 • \`/remind 30m 喝水\` 设定提醒 · \`/approvals\` 高危操作审批中心
 
@@ -61,6 +63,10 @@ export const HELP_FULL = `🤖 *AI 私人助手*
 • \`/schedule\` - 查看/管理定时 AI 任务
 • \`/schedule add 每天 09:00 检查服务器\` - 到点自动执行 AI 任务
 • \`/schedule add --engine claude --model sonnet 2h 汇总日志\` - 指定引擎与模型
+• \`/pause\` / \`/resume\` - 暂停当前任务并保存检查点，之后继续
+• \`/dryrun\` - 只读演练：预演变更而不落盘（仅 OpenCode）
+• \`/freeze\` / \`/unfreeze\` - 全局应急冻结与解除（冻结期间所有任务拒绝执行）
+• \`/browser\` - 服务端浏览器实时操作（Android App 的「浏览器」页）
 • \`/approvals [auto|strict|off]\` - 高危操作审批中心：查看待审批卡片、切换防护级别
 • \`/hooks [add 名称 | 模板]\` - 管理入站 Webhook 事件触发器，供 GitHub/监控告警触发 AI 处理
 • \`/remind 30m 喝水\` - 设定定时提醒（支持 30s/10m/2h/1d、18:30、明天 08:30）
@@ -262,6 +268,12 @@ export const BOT_MENU_COMMANDS: { command: string; description: string }[] = [
   { command: "cancel", description: "取消指定编号的提醒" },
   { command: "queue", description: "查看或清空排队消息" },
   { command: "stop", description: "停止当前任务" },
+  { command: "pause", description: "暂停当前任务并保存检查点" },
+  { command: "resume", description: "从检查点继续暂停的任务" },
+  { command: "dryrun", description: "只读演练与变更预演（仅 OpenCode）" },
+  { command: "freeze", description: "全局应急冻结（需 /unfreeze 解除）" },
+  { command: "unfreeze", description: "解除全局应急冻结" },
+  { command: "browser", description: "浏览器实时操作（Android App）" },
   { command: "retry", description: "重新发送上一条任务" },
   { command: "usage", description: "查看任务量、成功率、Token 与费用统计" },
   { command: "budget", description: "查看或设置每日/每月费用预算与告警" },

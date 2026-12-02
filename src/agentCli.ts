@@ -16,6 +16,7 @@ import { clip, clipTail } from "./messages.js"
 import type { SessionStore } from "./store.js"
 import { withRecentTurns } from "./statelessContext.js"
 import { CliDraftTracker } from "./agentCliStream.js"
+import { browserCliEnv, resolveCliSpawn, withBrowserCliHint } from "./browserCliHint.js"
 import { extractCliUsage, type TokenUsage } from "./tokenUsage.js"
 
 const DEFAULT_TIMEOUT_MS = 600_000
@@ -901,7 +902,9 @@ export class AgentCliService {
     const workDir = this.#resolveWorkDir(key)
     const stateless = profile.sessionMode === "stateless"
     const recalled = stateless ? withRecentTurns(this.#store.getRecentTurns(key, profile.id), query) : query
-    const prompt = argvBudgetError(profile.label, [recalled]) ? query : recalled
+    const basePrompt = argvBudgetError(profile.label, [recalled]) ? query : recalled
+    const hinted = withBrowserCliHint(basePrompt, { isNew, stateless })
+    const prompt = argvBudgetError(profile.label, [hinted]) ? basePrompt : hinted
     const args = buildCliArgs(profile, { workDir, sessionId, model, prompt }, isNew, {
       safeMode: safeModeEnabled(),
     })
@@ -913,10 +916,12 @@ export class AgentCliService {
     )
 
     return new Promise((resolve, reject) => {
-      const child = spawn(binPath, args, {
+      const target = resolveCliSpawn(binPath, args)
+      const child = spawn(target.command, target.args, {
         cwd: workDir,
         env: childEnv({
           ...process.env,
+          ...browserCliEnv(),
           ...profile.env,
           ...this.#proxyEnv?.(),
           ...secretEnvFor(key),

@@ -1,4 +1,4 @@
-import { readJsonObject, writePrivateAtomic } from "./jsonStore.js"
+import { createCoalescedJsonWriter, readJsonObject, type CoalescedJsonWriter } from "./jsonStore.js"
 import type { Logger } from "./logger.js"
 import { roundUsd, type TokenUsage } from "./tokenUsage.js"
 
@@ -116,6 +116,7 @@ function sanitizeDay(value: unknown): UsageDay {
 export class UsageStore {
   readonly #path: string
   readonly #log: Logger
+  readonly #writer: CoalescedJsonWriter
   #timeZone: string
   #chats: Record<string, ChatUsage> = Object.create(null) as Record<string, ChatUsage>
   #prunedAt = 0
@@ -125,6 +126,11 @@ export class UsageStore {
     this.#path = path
     this.#log = log
     this.#timeZone = timeZone
+    this.#writer = createCoalescedJsonWriter(
+      path,
+      () => JSON.stringify({ version: 1, chats: this.#chats } satisfies UsageFile, null, 2),
+      { onError: (err) => this.#log.warn("failed to persist usage store:", (err as Error).message) },
+    )
     this.#load()
   }
 
@@ -324,11 +330,6 @@ export class UsageStore {
   }
 
   #save(): void {
-    try {
-      const body: UsageFile = { version: 1, chats: this.#chats }
-      writePrivateAtomic(this.#path, JSON.stringify(body, null, 2))
-    } catch (err) {
-      this.#log.warn("failed to persist usage store:", (err as Error).message)
-    }
+    this.#writer.schedule()
   }
 }

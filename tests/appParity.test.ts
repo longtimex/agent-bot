@@ -72,12 +72,31 @@ test("every command in the App table has a branch, not just a name", () => {
  * catches what a compiler would have: renamed, mis-typed or invented members.
  */
 const UI_DIR = "android/app/src/main/java/com/agentbot/app/ui"
+const DATA_DIR = "android/app/src/main/java/com/agentbot/app/data"
 const VIEWMODEL_SOURCE = `${UI_DIR}/AppViewModel.kt`
 
+function readViewModelSource(): string {
+  assert.ok(existsSync(VIEWMODEL_SOURCE), `${VIEWMODEL_SOURCE} is missing`)
+  return readdirSync(UI_DIR)
+    .filter((name) => /^AppViewModel\w*\.kt$/.test(name))
+    .sort()
+    .map((name) => readFileSync(`${UI_DIR}/${name}`, "utf8"))
+    .join("\n")
+}
+
+function readClientSource(): string {
+  assert.ok(existsSync(`${DATA_DIR}/ApiClient.kt`), `${DATA_DIR}/ApiClient.kt is missing`)
+  return readdirSync(DATA_DIR)
+    .filter((name) => /^ApiClient\w*\.kt$/.test(name))
+    .sort()
+    .map((name) => readFileSync(`${DATA_DIR}/${name}`, "utf8"))
+    .join("\n")
+}
+
 function viewModelMembers(): Set<string> {
-  const source = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const source = readViewModelSource()
   const members = new Set<string>()
-  for (const match of source.matchAll(/^\s*(?:@\w+\s+)?(?:\s*(?:suspend|private|internal|open|override))*\s*(?:fun|val|var)\s+([A-Za-z_][A-Za-z0-9_]*)/gm)) {
+  for (const match of source.matchAll(/^\s*(?:@\w+\s+)?(?:\s*(?:suspend|private|internal|open|override))*\s*(?:fun|val|var)\s+(?:AppViewModel\.)?([A-Za-z_][A-Za-z0-9_]*)/gm)) {
     members.add(match[1]!)
   }
   return members
@@ -114,7 +133,7 @@ test("the App only calls ViewModel members that exist", () => {
 test("cc-switch and magpie render the server's actionable catalogs", () => {
   const cc = readFileSync(`${UI_DIR}/CcScreen.kt`, "utf8")
   const magpie = readFileSync(`${UI_DIR}/MagpieScreen.kt`, "utf8")
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
 
   assert.ok(cc.includes("vm.ccViews.forEach") && cc.includes("vm.ccCommands.isNotEmpty()"), "cc-switch must render both view and exec catalogs")
   assert.ok(magpie.includes("overview?.views") && magpie.includes("overview?.commands"), "magpie must render both view and exec catalogs")
@@ -135,7 +154,6 @@ test("cc-switch and magpie render the server's actionable catalogs", () => {
  * with no App caller has to be listed as deliberate below.
  */
 const API_SOURCE = "src/api.ts"
-const CLIENT_SOURCE = "android/app/src/main/java/com/agentbot/app/data/ApiClient.kt"
 const LOCALSTORE_SOURCE = "android/app/src/main/java/com/agentbot/app/data/LocalStore.kt"
 
 /**
@@ -151,7 +169,7 @@ function serverResources(): string[] {
 }
 
 function clientResources(): string[] {
-  const source = readFileSync(CLIENT_SOURCE, "utf8")
+  const source = readClientSource()
   // A suffix test such as endsWith("/events") names a path but calls nothing; drop those
   const calls = source.replace(/\.(endsWith|startsWith|contains)\(\s*"[^"]*"\s*\)/g, "")
   // "/task", "/cc/exec", "/history?limit=$limit", "/task/$id/stop": the first segment is the resource
@@ -198,7 +216,7 @@ function pathHeads(source: string): string[] {
 }
 
 test("the live driver probes every endpoint ApiClient calls", () => {
-  const client = [...new Set(pathHeads(readFileSync(CLIENT_SOURCE, "utf8")))]
+  const client = [...new Set(pathHeads(readClientSource()))]
   const driven = pathHeads(readFileSync(DRIVER_SOURCE, "utf8"))
   assert.ok(client.length > 40, `the ApiClient scan must find its endpoint paths, found ${client.length}`)
   const uncovered = client.filter((path) => !driven.some((probe) => probe.startsWith(path) || path.startsWith(probe))).sort()
@@ -214,6 +232,7 @@ test("the App's models decode exactly the fields the server sends", () => {
     "src/usage.ts": readFileSync("src/usage.ts", "utf8"),
     "src/history.ts": readFileSync("src/history.ts", "utf8"),
     "src/apiTaskTypes.ts": readFileSync("src/apiTaskTypes.ts", "utf8"),
+    "src/browserTypes.ts": readFileSync("src/browserTypes.ts", "utf8"),
   }
   const day = tsInterfaceFields(sources, "UsageDay")
   const cases: Array<[kotlin: string, server: Set<string>]> = [
@@ -227,6 +246,14 @@ test("the App's models decode exactly the fields the server sends", () => {
     // App's whole task lifecycle: polling, progress, the reply and its media cards.
     ["Task", tsInterfaceFields(sources, "ApiTaskView")],
     ["TaskMedia", tsInterfaceFields(sources, "ApiTaskMediaView")],
+    ["BrowserSession", tsInterfaceFields(sources, "BrowserSessionView")],
+    ["BrowserTab", tsInterfaceFields(sources, "BrowserTabView")],
+    ["BrowserPageMeta", tsInterfaceFields(sources, "BrowserPageMeta")],
+    ["BrowserHeading", tsInterfaceFields(sources, "BrowserHeading")],
+    ["BrowserElementSummary", tsInterfaceFields(sources, "BrowserElementSummary")],
+    ["BrowserPageSnapshot", tsInterfaceFields(sources, "BrowserPageSnapshot")],
+    ["BrowserDownload", tsInterfaceFields(sources, "BrowserDownloadView")],
+    ["BrowserProfileInfo", tsInterfaceFields(sources, "BrowserProfileInfo")],
   ]
   for (const [kotlin, server] of cases) {
     const app = appModelFields(kotlin)
@@ -452,9 +479,9 @@ test("the history page confirms before deleting records that cannot be restored"
 })
 
 test("clearing history reports how many records the server actually deleted", () => {
-  const client = readFileSync("android/app/src/main/java/com/agentbot/app/data/ApiClient.kt", "utf8")
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
-  const clear = /suspend fun clearHistory\([\s\S]*?\n    \}\n/.exec(client)?.[0]
+  const client = readClientSource()
+  const viewModel = readViewModelSource()
+  const clear = /suspend fun (?:ApiClient\.)?clearHistory\([\s\S]*?\n(?:    )?\}\n/.exec(client)?.[0]
   assert.ok(clear, "clearHistory must stay one ApiClient function")
   assert.match(clear, /res\["cleared"\]/, "DELETE /history returns the number of records it removed")
   assert.match(clear, /: Int\b/, "the caller needs the count, not just a completed request")
@@ -477,7 +504,7 @@ test("share sheets never offer Agent Bot as their own destination", () => {
   )
 
   const history = readFileSync(`${UI_DIR}/ListScreens.kt`, "utf8")
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
   assert.match(history, /ShareIntents\.chooser\(context, send, "分享任务历史"\)/)
   assert.match(viewModel, /ShareIntents\.chooser\(appContext, send, "分享每日报告"\)/)
   assert.match(viewModel, /ShareIntents\.chooser\(appContext, share, "数据备份"\)/)
@@ -546,9 +573,9 @@ test("automation screens distinguish loading, delivery setup and read failures",
 })
 
 test("retrying an automation page also refreshes the delivery setup", () => {
-  const source = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const source = readViewModelSource()
   for (const resource of ["reminders", "schedules"]) {
-    const body = new RegExp(`fun refresh${resource[0]!.toUpperCase()}${resource.slice(1)}\\(\\)[\\s\\S]*?\\n    \\}`).exec(source)?.[0]
+    const body = new RegExp(`(^ *)fun (?:AppViewModel\\.)?refresh${resource[0]!.toUpperCase()}${resource.slice(1)}\\(\\)[\\s\\S]*?\\n\\1\\}`, "m").exec(source)?.[0]
     assert.ok(body, `refresh${resource[0]!.toUpperCase()}${resource.slice(1)} must stay one function`)
     assert.match(
       body,
@@ -565,7 +592,7 @@ test("retrying an automation page also refreshes the delivery setup", () => {
  * on the queue page, and keep a failed read from turning a valid list into an empty queue.
  */
 test("queue actions report success and failure on the queue page", () => {
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
   const queue = readFileSync(`${UI_DIR}/SessionScreen.kt`, "utf8")
   const retryRecord = /fun retryRecord\(taskId: String\) \{[\s\S]*?\n    \}/.exec(viewModel)?.[0]
   assert.ok(retryRecord, "retryRecord must stay one function so its feedback can be checked")
@@ -611,7 +638,7 @@ test("queue actions report success and failure on the queue page", () => {
  * Pin the write order and the failure branch in the ViewModel, in addition to the UI condition.
  */
 test("a failed queue refresh keeps the rows it could not re-read", () => {
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
   const refresh = /fun refreshQueue\(\) \{[\s\S]*?\n    \}/.exec(viewModel)?.[0]
   assert.ok(refresh, "refreshQueue must stay one function so its failure semantics can be checked")
   const nextQueue = refresh.indexOf("val nextQueue = api.queue(conn())")
@@ -654,18 +681,18 @@ test("the status page keeps its connection address readable on a phone", () => {
  * typed line was gone. Validation now keeps the dialog; every other outcome lands on the page.
  */
 test("model actions report their outcome on the model page", () => {
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
   const screen = readFileSync(`${UI_DIR}/ModelsScreen.kt`, "utf8")
   assert.ok(
     /var modelActionError by mutableStateOf<String\?>\(null\)\n\n/.test(viewModel),
     "modelActionError is read by ModelsScreen, so its getter cannot be private",
   )
   assert.ok(
-    /var modelDraftRejected by mutableStateOf\(false\)\n\s+private set\n\n/.test(viewModel),
+    /var modelDraftRejected by mutableStateOf\(false\)\n\s+(?:private|internal) set\n\n/.test(viewModel),
     "a form rejection must be distinguishable from a server failure",
   )
 
-  const add = /fun addCustomModel\(input: String\): Boolean \{[\s\S]*?\n    \}/.exec(viewModel)?.[0]
+  const add = /(^ *)fun (?:AppViewModel\.)?addCustomModel\(input: String\): Boolean \{[\s\S]*?\n\1\}/m.exec(viewModel)?.[0]
   assert.ok(add, "addCustomModel must keep an explicit validation result")
   assert.ok(!add.includes("connectionError"), "an add failure must not go to the chat-only banner")
   assert.match(add, /modelActionError = "用法：/, "missing fields must explain the accepted format")
@@ -676,7 +703,7 @@ test("model actions report their outcome on the model page", () => {
     ["assignAgentModel", "绑定 Agent 模型失败"],
     ["removeCustomModel", "删除模型失败"],
   ] as const) {
-    const action = new RegExp(`fun ${name}\\([^)]*\\)[\\s\\S]*?\\n    \\}`).exec(viewModel)?.[0]
+    const action = new RegExp(`(^ *)fun (?:AppViewModel\\.)?${name}\\([^)]*\\)[\\s\\S]*?\\n\\1\\}`, "m").exec(viewModel)?.[0]
     assert.ok(action, `${name} must stay one function so its feedback can be checked`)
     assert.ok(action.includes(`modelActionError = "${message}：\${err.message}"`), `${message} must stay on the model page`)
     assert.ok(!action.includes("connectionError"), `${name} must not hide its failure in the chat-only banner`)
@@ -694,7 +721,7 @@ test("model actions report their outcome on the model page", () => {
     /if \(ok\) onDismiss\(\)/,
     "only a successful add may close the dialog, otherwise the reason disappears with it",
   )
-  const fullAdd = /fun addCustomModelFull\([\s\S]*?\n    \}/.exec(viewModel)?.[0]
+  const fullAdd = /(^ *)fun (?:AppViewModel\.)?addCustomModelFull\([\s\S]*?\n\1\}/m.exec(viewModel)?.[0]
   assert.ok(fullAdd, "the structured form needs its own action so its feedback can be checked")
   assert.match(fullAdd, /modelActionError = it\.message/, "a rejected add must report on this page")
   assert.ok(!fullAdd.includes("connectionError"), "an add failure must not go to the chat-only banner")
@@ -702,14 +729,14 @@ test("model actions report their outcome on the model page", () => {
 })
 
 test("config and access writes explain failures on their own page", () => {
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
   const config = readFileSync(`${UI_DIR}/ConfigScreen.kt`, "utf8")
   const access = readFileSync(`${UI_DIR}/AccessScreen.kt`, "utf8")
 
   assert.match(viewModel, /var configActionError by mutableStateOf<String\?>\(null\)/, "config writes need a page-local error")
   assert.match(viewModel, /var configDraftRejected by mutableStateOf\(false\)/, "the prompt needs to know a malformed draft")
   assert.match(viewModel, /configActionError = "用法：KEY 值/, "a malformed add must explain the accepted format")
-  assert.match(viewModel, /fun setConfig\(key: String, value: String, onResult/, "the prompt needs an asynchronous result callback")
+  assert.match(viewModel, /fun (?:AppViewModel\.)?setConfig\(key: String, value: String, onResult/, "the prompt needs an asynchronous result callback")
   assert.match(viewModel, /configActionError = "更新配置失败：\$\{err\.message\}"/, "a failed write must stay on the config page")
   assert.match(viewModel, /configActionError = "更新配置失败：[\s\S]{0,100}configDraftRejected = true/, "a server-rejected write needs its reason inside the prompt")
   assert.match(viewModel, /configActionError = "删除配置失败：\$\{err\.message\}"/, "a failed delete must stay on the config page")
@@ -795,7 +822,7 @@ test("the shared text prompt can show an inline validation error", () => {
  */
 test("the App renders every reply medium and explains failures", () => {
   const chat = readFileSync(`${UI_DIR}/ChatScreen.kt`, "utf8")
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
   for (const route of ['item.kind == "image" -> ImageMedia', 'item.kind == "video" -> VideoMedia', "else -> MediaCard"]) {
     assert.ok(chat.includes(route), `AssistantMedia lost a reply kind: ${route}`)
   }
@@ -820,7 +847,7 @@ test("a media decodes error stays visible in the player instead of closing the d
 })
 
 test("an APK update resumes after the install-permission page", () => {
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
   assert.ok(viewModel.includes("pendingInstallApk"), "the verified APK has to survive the Settings trip")
   assert.ok(viewModel.includes("resumePendingInstall()"), "returning to the foreground must continue installation")
   assert.ok(
@@ -874,7 +901,7 @@ test("scanning a pairing QR fills the form instead of saving an unreviewed addre
 })
 
 test("a failed pairing probe leaves the saved connection untouched", () => {
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
+  const viewModel = readViewModelSource()
   const settings = readFileSync(SETTINGS_SOURCE, "utf8")
   const save = /suspend fun saveConnection[\s\S]*?\n    }\n/.exec(viewModel)?.[0]
   assert.ok(save, "saveConnection must stay a suspend function in AppViewModel.kt")
@@ -914,7 +941,7 @@ test("an unpaired chat leads to setup instead of offering messages it cannot sen
 
 test("the settings screen previews the real API path and warns about phone loopback", () => {
   const scanner = readFileSync(SETTINGS_SOURCE, "utf8")
-  const client = readFileSync(CLIENT_SOURCE, "utf8")
+  const client = readClientSource()
   assert.ok(scanner.includes("ApiFormat.apiUrl(normalized)"), "the settings field must preview /api/v1")
   assert.ok(scanner.includes("ApiFormat.connectionWarning(normalized)"), "the settings field must explain unreachable addresses")
   assert.ok(client.includes('host == "localhost" || host == "127.0.0.1"'), "loopback detection must cover localhost and 127.0.0.1")
@@ -1095,7 +1122,7 @@ const BASE_URL_STEPS = [
 ]
 
 test("the App's pasted-address rule keeps a reverse-proxy subpath", () => {
-  const client = readFileSync(CLIENT_SOURCE, "utf8")
+  const client = readClientSource()
   for (const step of BASE_URL_STEPS) {
     assert.ok(client.includes(step), `normalizeBaseUrl no longer matches its mirror:\n${step}`)
   }
@@ -1156,7 +1183,7 @@ const SERVER_CLOCK_STEPS = [
 ]
 
 test("the App measures durations on the server's clock", () => {
-  const client = readFileSync(CLIENT_SOURCE, "utf8")
+  const client = readClientSource()
   for (const step of SERVER_CLOCK_STEPS) {
     assert.ok(client.includes(step), `observeServerClock no longer matches its mirror:\n${step}`)
   }
@@ -1233,7 +1260,7 @@ const ENC_FALLBACK_STEPS = [
 ]
 
 test("the App retries non-sensitive calls on explicit API_ENCRYPTION=0 and never silently downgrades secrets or AEAD failures", () => {
-  const client = readFileSync(CLIENT_SOURCE, "utf8")
+  const client = readClientSource()
   for (const step of ENC_FALLBACK_STEPS) {
     assert.ok(client.includes(step), `the encrypted-request path no longer matches its pin:\n${step}`)
   }
@@ -1262,7 +1289,7 @@ test("the App retries non-sensitive calls on explicit API_ENCRYPTION=0 and never
 })
 
 test("the App gives large streamed uploads a long write timeout", () => {
-  const client = readFileSync(CLIENT_SOURCE, "utf8")
+  const client = readClientSource()
   assert.match(client, /\.writeTimeout\(30, TimeUnit\.MINUTES\)/)
   assert.match(client, /asRequestBody\(att\.mime\.toMediaTypeOrNull\(\)\)/)
 })
@@ -1288,8 +1315,8 @@ test("attachment sizes read the same before and after sending", () => {
  * repeats the same request rather than silently switching engines.
  */
 test("a rejected send gives the prompt and one-off model back", () => {
-  const viewModel = readFileSync(VIEWMODEL_SOURCE, "utf8")
-  const send = /fun send\(text: String\): Boolean \{[\s\S]*?\n    \}/.exec(viewModel)?.[0]
+  const viewModel = readViewModelSource()
+  const send = /fun send\(text: String(?:, dryRun: Boolean = false)?\): Boolean \{[\s\S]*?\n    \}/.exec(viewModel)?.[0]
   assert.ok(send, "send must stay one function so its failure semantics can be checked")
   assert.match(send, /if \(draft\.isBlank\(\)\) updateDraft\(raw\)/, "a dropped send must restore the typed prompt")
   assert.match(send, /oneOffEngine = engine[\s\S]*?oneOffModel = model/, "a retry must keep the one-off engine and model")

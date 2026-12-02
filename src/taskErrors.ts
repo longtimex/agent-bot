@@ -7,6 +7,9 @@ export const TASK_ERROR_CODES: readonly ApiTaskErrorCode[] = [
   "MODEL_UNAVAILABLE",
   "TASK_TIMEOUT",
   "TASK_CANCELLED",
+  "SYSTEM_FROZEN",
+  "DRY_RUN_UNSUPPORTED",
+  "DRY_RUN_NOT_READ_ONLY",
   "ATTACHMENT_FAILED",
   "UNKNOWN",
 ]
@@ -18,6 +21,9 @@ export function isTaskErrorCode(value: unknown): value is ApiTaskErrorCode {
 /** Turn the engine's terminal error text into a stable code operators can grep for. */
 export function classifyTaskError(detail: string): ApiTaskErrorCode {
   if (/已取消当前任务|任务已取消|aborted|cancelled|operation was aborted/i.test(detail)) return "TASK_CANCELLED"
+  if (/系统已全局冻结|全局冻结中|全局冻结（/i.test(detail)) return "SYSTEM_FROZEN"
+  if (/只读演练期间检测到工作区改动/i.test(detail)) return "DRY_RUN_NOT_READ_ONLY"
+  if (/只读演练(?:需要 Git 工作区|仅支持 OpenCode|无法保证只读)/i.test(detail)) return "DRY_RUN_UNSUPPORTED"
   if (/未找到\s+\S+\s+可执行文件|ECONNREFUSED|fetch failed|bad port|network|socket|OpenCode.*(?:未运行|不可用|无法连接)|健康检查失败|请求失败.*(?:ECONN|ENOTFOUND|ETIMEDOUT|EAI_AGAIN)/i.test(detail)) {
     return "ENGINE_UNAVAILABLE"
   }

@@ -30,7 +30,7 @@ export async function routeTasks(
         const text = form.text.trim()
         if (!text && (form.attachments?.length ?? 0) === 0) throw new ApiError(400, "缺少 text 字段")
         if (text.length > 12_000) throw new ApiError(400, "消息太长（上限 12000 字），请分段发送")
-        const task = await deps.tasks.submitSaved(deps.expandAlias(text), form.engine, form.model, form.attachments, form.failed)
+        const task = await deps.tasks.submitSaved(deps.expandAlias(text), form.engine, form.model, form.attachments, form.failed, true, form.mode)
         deps.json(ctx.res, 202, { task: deps.tasks.view(task) })
         return true
       }
@@ -45,7 +45,11 @@ export async function routeTasks(
       const expanded = deps.expandAlias(text)
       const engine = typeof body.engine === "string" && body.engine.trim() ? body.engine.trim() : undefined
       const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined
-      const task = await deps.tasks.submit(expanded, engine, model, attachments)
+      if (body.mode !== undefined && body.mode !== "run" && body.mode !== "dry-run") {
+        throw new ApiError(400, "mode 只能是 run 或 dry-run")
+      }
+      const mode = body.mode === "dry-run" ? "dry-run" : "run"
+      const task = await deps.tasks.submit(expanded, engine, model, attachments, mode)
       deps.json(ctx.res, 202, { task: deps.tasks.view(task) })
       return true
     }
@@ -60,7 +64,7 @@ export async function routeTasks(
   if (resource === "task" && id && action === "events" && method === "GET") {
       const task = deps.tasks.get(id)
       if (!task) throw new ApiError(404, "任务不存在或已被清理")
-      if (task.status === "done" || task.status === "failed" || task.status === "cancelled") {
+      if (task.status === "done" || task.status === "failed" || task.status === "cancelled" || task.status === "paused") {
         // Already settled: a single snapshot response is friendlier than an
         // event stream that closes after one frame
         deps.json(ctx.res, 200, { task: deps.tasks.view(task) })
@@ -75,6 +79,18 @@ export async function routeTasks(
       return true
     }
 
+  if (resource === "task" && id && method === "POST" && action === "pause") {
+      const task = deps.tasks.pauseTask(id)
+      deps.json(ctx.res, 200, { ok: true, task: deps.tasks.view(task) })
+      return true
+    }
+
+  if (resource === "task" && id && method === "POST" && action === "resume") {
+      const task = deps.tasks.resumeTask(id)
+      deps.json(ctx.res, 202, { ok: true, task: deps.tasks.view(task) })
+      return true
+    }
+
   if (resource === "task" && id && method === "POST" && action === "stop") {
       const task = deps.tasks.stopTask(id)
       deps.json(ctx.res, 200, { ok: true, task: deps.tasks.view(task) })
@@ -84,8 +100,8 @@ export async function routeTasks(
   if (resource === "task" && id && method === "POST" && action === "retry") {
       const failed = deps.tasks.get(id)
       if (!failed || failed.key !== deps.appKey) throw new ApiError(404, "任务不存在或已被清理")
-      if (failed.status === "queued" || failed.status === "running") {
-        throw new ApiError(409, "任务还在排队或执行中，请先停止")
+      if (failed.status === "queued" || failed.status === "running" || failed.status === "paused") {
+        throw new ApiError(409, "任务还在排队、执行或暂停中，请先停止或继续")
       }
       // Telegram's /retry replays the captured prompt, so reuse the stored text,
       // engine, model pin and attachments instead of a text-only client copy.
@@ -106,7 +122,7 @@ export async function routeTasks(
       }
       const note = unreadable > 0 ? `${failed.text}\n\n[附件处理失败]\n${unreadable} 个附件已从收件目录清理，本次重试无法读取` : failed.text
       // Pass discardOnError=false so a 409 queue-full rejection never deletes the original task's inbox files.
-      const task = await deps.tasks.submitSaved(note, failed.engine, failed.model, readable.length > 0 ? readable : undefined, [], false)
+      const task = await deps.tasks.submitSaved(note, failed.engine, failed.model, readable.length > 0 ? readable : undefined, [], false, failed.mode ?? "run")
       deps.json(ctx.res, 202, { ok: true, retriedFrom: id, task: deps.tasks.view(task) })
       return true
     }
@@ -117,7 +133,11 @@ export async function routeTasks(
       const body = await deps.readJsonBody(ctx.req)
       const name = typeof body.name === "string" ? body.name : ""
       const value = typeof body.value === "string" ? body.value : ""
-      deps.json(ctx.res, 200, await provideTaskSecret(deps.tasks, task, name, value))
+      deps.json(ctx.res, 200, await provideTaskSecret({
+        submit: (text, engine, model, mode) => deps.tasks.submit(text, engine, model, undefined, mode),
+        view: (item) => deps.tasks.view(item),
+        maskTask: (item) => deps.tasks.maskTaskSecrets(item.id),
+      }, task, name, value))
       return true
     }
 

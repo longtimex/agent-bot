@@ -3,10 +3,13 @@ import type { Logger } from "./logger.js"
 import { Opencode, OpencodeError, type PromptFile } from "./opencode.js"
 import { activeOpencodeSupervisor } from "./opencodeSupervisor.js"
 import type { SessionStore } from "./store.js"
-import { snapshotWorkspace, workspaceChanges } from "./workspaceChanges.js"
+import { snapshotWorkspace, workspaceChanges, type WorkspaceSnapshot } from "./workspaceChanges.js"
 import { activeSecretVault } from "./secretVault.js"
 import { activeApprovalManager } from "./approvals.js"
 import type { TokenUsage } from "./tokenUsage.js"
+import { activeFreezeController } from "./freeze.js"
+import { buildDryRunPrompt, type TaskMode } from "./taskControl.js"
+import { withWorkDirLock } from "./workDirLock.js"
 
 export interface ResolvedModel {
   providerID: string
@@ -34,12 +37,16 @@ export interface EngineCallOptions {
   model?: ResolvedModel
   /** CLI model override; the per-session preference applies when omitted. */
   cliModel?: string
+  mode?: TaskMode
   signal?: AbortSignal
   onProgress?: (summary: string) => void
   /** The answer so far, for clients that render it while it is written. */
   onDraft?: (text: string) => void
   /** Token/cost usage reported by OpenCode or supported CLI engines on completion. */
   onUsage?: (usage: TokenUsage) => void
+  onWorkspaceSnapshot?: (snapshot: WorkspaceSnapshot) => void
+  /** Called when a git workspace existed and changed during the run. */
+  onWorkspaceChanges?: (summary: string) => void
 }
 
 /**
@@ -48,30 +55,47 @@ export interface EngineCallOptions {
  * transparently recovers when the server lost it (404).
  */
 export async function callEngine(deps: EngineCallDeps, opts: EngineCallOptions): Promise<string> {
-  // Secrets given through a 安全输入 card exist as files only while this chat's task runs
-  const removeSecrets = activeSecretVault()?.materialize(opts.key)
-  try {
-    return await runEngine(deps, opts)
-  } finally {
-    removeSecrets?.()
+  activeFreezeController()?.assertCanRun("任务")
+  const workDir = deps.agents.workDir?.(opts.key)
+  const run = async (): Promise<string> => {
+    activeFreezeController()?.assertCanRun("任务")
+    if (opts.signal?.aborted) throw new Error("已取消当前任务。")
+    // Secrets given through a 安全输入 card exist as files only while this chat's task runs
+    const removeSecrets = activeSecretVault()?.materialize(opts.key)
+    try {
+      return await runEngine(deps, opts, workDir)
+    } finally {
+      removeSecrets?.()
+    }
   }
+  return workDir ? withWorkDirLock(workDir, run) : run()
 }
 
-async function runEngine(deps: EngineCallDeps, opts: EngineCallOptions): Promise<string> {
+async function runEngine(deps: EngineCallDeps, opts: EngineCallOptions, resolvedWorkDir?: string): Promise<string> {
+  const mode = opts.mode ?? "run"
+  if (mode === "dry-run" && opts.engine !== "opencode") {
+    throw new Error(`只读演练仅支持 OpenCode 引擎；${opts.engine} 无法保证不修改文件或执行外部副作用。`)
+  }
+  const prompt = mode === "dry-run" ? buildDryRunPrompt(opts.text) : opts.text
+
   // Interactive high-risk approval gate before invoking either engine.
   const approvals = activeApprovalManager()
-  if (approvals) await approvals.guardPrompt(opts.key, opts.text, opts.signal)
+  if (approvals) await approvals.guardPrompt(opts.key, prompt, opts.signal)
 
   // Snapshot the git workspace before either engine edits files, so /diff, /undo and /commit work for both.
-  const workDir = deps.agents.workDir?.(opts.key)
+  const workDir = resolvedWorkDir ?? deps.agents.workDir?.(opts.key)
   const snapshot = workDir ? snapshotWorkspace(workDir) : undefined
+  if (mode === "dry-run" && !snapshot) {
+    throw new Error("只读演练需要 Git 工作区，以便服务端核验执行前后差异。请先初始化或切换工作目录。")
+  }
+  if (snapshot) opts.onWorkspaceSnapshot?.(snapshot)
 
   if (opts.engine !== "opencode") {
     const notice = cliAttachmentNotice(opts.files)
     const reply = await deps.agents.prompt(
       opts.key,
       opts.engine,
-      notice ? `${opts.text}\n\n${notice}` : opts.text,
+      notice ? `${prompt}\n\n${notice}` : prompt,
       opts.cliModel,
       opts.onProgress,
       opts.signal,
@@ -80,6 +104,7 @@ async function runEngine(deps: EngineCallDeps, opts: EngineCallOptions): Promise
       opts.onUsage,
     )
     const changes = snapshot ? workspaceChanges.finish(opts.key, snapshot, opts.engine) : undefined
+    if (changes) opts.onWorkspaceChanges?.(changes)
     return changes ? `${reply}\n\n${changes}` : reply
   }
 
@@ -99,8 +124,8 @@ async function runEngine(deps: EngineCallDeps, opts: EngineCallOptions): Promise
     let unsubscribe: (() => void) | undefined
     let touch: (() => void) | undefined
     const promptOnce = (): Promise<string> =>
-      deps.oc.prompt(sessionID, opts.text, {
-        agent: deps.opencodeAgent,
+      deps.oc.prompt(sessionID, prompt, {
+        agent: mode === "dry-run" ? "planner" : deps.opencodeAgent,
         ...(model ? { model: { providerID: model.providerID, modelID: model.modelID } } : {}),
         idleTimeoutMs: deps.taskTimeoutMs,
         maxTimeoutMs: deps.taskMaxTimeoutMs,
@@ -169,6 +194,7 @@ async function runEngine(deps: EngineCallDeps, opts: EngineCallOptions): Promise
         reply = `${LOST_SESSION_NOTICE}\n\n${await promptOnce()}`
       }
       const changes = snapshot ? workspaceChanges.finish(opts.key, snapshot, "opencode") : undefined
+      if (changes) opts.onWorkspaceChanges?.(changes)
       return changes ? `${reply}\n\n${changes}` : reply
     } finally {
       unsubscribe?.()

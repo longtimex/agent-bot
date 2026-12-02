@@ -1,15 +1,25 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { randomBytes, timingSafeEqual } from "node:crypto"
-import { gzipSync } from "node:zlib"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { writePrivateAtomic } from "./jsonStore.js"
 import type { AgentCliInstaller } from "./agentInstaller.js"
-import { decodeEncKey, decryptPayload, encryptPayload, ENC_HEADER, ENC_VERSION, randomEncKey } from "./apiCrypto.js"
-import { isModelResetWord, resolveModelKey, type ModelInfo } from "./models.js"
+import { decodeEncKey, encryptPayload, ENC_HEADER, ENC_VERSION, randomEncKey } from "./apiCrypto.js"
 import type { ModelAdmin } from "./modelAdmin.js"
-import { resolveOpencodeModel } from "./engineCall.js"
 import { CcSwitchBusyError, redactSecrets, type CcSwitchService } from "./ccswitch.js"
+import {
+  adoptSessionState,
+  applySessionModel,
+  buildInfoView,
+  buildSessionView,
+  buildStatusView,
+  defaultJsonBodyLimit,
+  handoffSessionState,
+  readApiJsonBody,
+  resetAllCliSessions,
+  writeApiJsonResponse,
+  type ApiSessionHelperDeps,
+} from "./apiSessionHelpers.js"
 import { API_PREFIX, ApiError, type ApiRequestContext } from "./apiCore.js"
 import { ApiTaskManager } from "./apiTasks.js"
 import { AuthFailureLimiter } from "./apiRateLimit.js"
@@ -37,7 +47,6 @@ import {
   type PersonalRouteDeps,
 } from "./apiPersonal.js"
 import { routeAccounts as routeAccountsApi, routeNotices as routeNoticesApi, routeSettings as routeSettingsApi } from "./apiAccounts.js"
-import { mergeCustomModels } from "./apiPersonal.js"
 import type { SessionStore } from "./store.js"
 import type { UsageStore } from "./usage.js"
 import type { TaskHistoryStore } from "./history.js"
@@ -71,6 +80,12 @@ import type { ChatTranscriptStore } from "./chatTranscript.js"
 import { UsageBudgetStore } from "./usageBudget.js"
 import { ApprovalManager } from "./approvals.js"
 import { WebhookStore } from "./webhooks.js"
+import { FreezeController } from "./freeze.js"
+import { routeFreeze } from "./apiFreeze.js"
+import { routeBrowser } from "./apiBrowser.js"
+import { BrowserSessionManager } from "./browserSession.js"
+import { createDefaultBrowserSessionManager } from "./browserRuntime.js"
+import { localBrowserApiBase, removeBrowserAgentAuth, writeBrowserAgentAuth } from "./browserCliHint.js"
 
 // Attachment uploads are base64 on the same endpoint. There is deliberately no
 // fixed application-level ceiling: the JSON body is still bounded by available
@@ -146,13 +161,13 @@ export interface ApiServerOptions {
   webhooks?: WebhookStore
   /** Sends a completion/alert notice to the paired owner chat when enabled. */
   notifyOwner?: (text: string) => Promise<void>
+  /** Shared emergency-stop controller. */
+  freeze?: FreezeController
+  /** Optional browser manager for tests or an embedding that owns the runtime. */
+  browser?: BrowserSessionManager
 }
 
-/** Base64 inflates by 4/3; the extra megabyte covers the prompt text and JSON framing. */
-export function defaultJsonBodyLimit(maxMediaBytes: number): number {
-  return Math.ceil((maxMediaBytes * 4 * 4) / 3) + 1024 * 1024
-}
-
+export { defaultJsonBodyLimit } from "./apiSessionHelpers.js"
 export { ApiError, type ApiRequestContext } from "./apiCore.js"
 export { CC_EXEC_COMMANDS, CC_VIEWS } from "./apiCcSpecs.js"
 
@@ -222,6 +237,8 @@ export class ApiServer {
   readonly #opts: ApiServerOptions
   readonly #log: Logger
   readonly #token: string
+  /** Scoped token accepted solely on `/api/v1/browser*` so Agent CLIs never need the root API token. */
+  readonly #browserToken = randomBytes(24).toString("hex")
   readonly #encKey?: Buffer
   #server?: Server
   /** Update/check can run npm for minutes; one at a time keeps the repo files sane. */
@@ -235,6 +252,8 @@ export class ApiServer {
   readonly #budget: UsageBudgetStore
   readonly #approvals: ApprovalManager
   readonly #webhooks: WebhookStore
+  readonly #freeze?: FreezeController
+  readonly #browser: BrowserSessionManager
   readonly #agentModels: AgentModelCatalog
   /** Per-request encryption keys, stashed at dispatch so #readJsonBody/#json need no new params. */
   readonly #bodyKeys = new WeakMap<IncomingMessage, Buffer>()
@@ -268,6 +287,14 @@ export class ApiServer {
     this.#budget = options.budget ?? new UsageBudgetStore(resolve(options.cfg.dataDir, "budget.json"), options.log)
     this.#approvals = options.approvals ?? new ApprovalManager(resolve(options.cfg.dataDir, "approvals.json"), options.log)
     this.#webhooks = options.webhooks ?? new WebhookStore(resolve(options.cfg.dataDir, "webhooks.json"), options.log)
+    this.#freeze = options.freeze ?? new FreezeController(resolve(options.cfg.dataDir, "freeze.json"), options.log)
+    this.#browser =
+      options.browser ??
+      createDefaultBrowserSessionManager(options.log, this.#freeze, () => options.proxies?.active()?.url, {
+        dataDir: options.cfg.dataDir,
+        inboxDir: options.cfg.inboxDir,
+        outboxDir: options.cfg.outboxDir,
+      })
     this.#taskManager = new ApiTaskManager({
       cfg: options.cfg,
       oc: options.oc,
@@ -284,6 +311,7 @@ export class ApiServer {
       transcripts: options.transcripts,
       settings: options.settings,
       notifyOwner: options.notifyOwner,
+      freeze: this.#freeze,
     })
     this.#agentActions = new ApiAgentActions({
       agents: options.agents,
@@ -307,6 +335,16 @@ export class ApiServer {
     return `http://${addr.address}:${addr.port}`
   }
 
+  get browserAgentEndpoint(): string | undefined {
+    const addr = this.#server?.address()
+    if (!addr || typeof addr === "string") return undefined
+    return localBrowserApiBase(addr.address, addr.port, this.#opts.cfg.api.bind)
+  }
+
+  get browserAgentToken(): string {
+    return this.#browserToken
+  }
+
   async start(): Promise<void> {
     const server = createServer((req, res) => {
       void this.#handle(req, res).catch((err: unknown) => {
@@ -315,9 +353,7 @@ export class ApiServer {
         else res.end()
       })
     })
-    // Attachment uploads are the only long bodies. A 120s request timeout cut off
-    // a phone sending a large video over a slow uplink before the file was complete.
-    // Node's socket idle timeout still closes a client that stops sending.
+    // Attachment uploads are long bodies; Node's socket idle timeout still closes stalled peers.
     server.requestTimeout = 0
     server.headersTimeout = 30_000
     server.keepAliveTimeout = 5_000
@@ -334,11 +370,18 @@ export class ApiServer {
         resolve()
       })
     })
-    // Without a listener here any later 'error' event — a socket the kernel refuses to
-    // accept, an EMFILE under load — would be thrown at the process and take the bot down.
+    // Without a listener here any later 'error' event would be thrown at the process.
     server.on("error", (err: Error) => {
       this.#log.error("api server error:", err.message)
     })
+    const browserUrl = this.browserAgentEndpoint
+    if (browserUrl) {
+      try {
+        writeBrowserAgentAuth(this.#opts.cfg.dataDir, browserUrl, this.#browserToken)
+      } catch (err) {
+        this.#log.warn("failed to persist browser-agent auth:", (err as Error).message)
+      }
+    }
     this.#log.info(`api listening on http://${this.#opts.cfg.api.bind}:${this.#opts.cfg.api.port}${API_PREFIX}`)
   }
 
@@ -351,10 +394,11 @@ export class ApiServer {
     const server = this.#server
     if (!server) return
     this.#server = undefined
+    removeBrowserAgentAuth(this.#opts.cfg.dataDir)
+    await this.#browser.dispose()
     this.#taskManager.stopAll()
     const closing = new Promise<void>((resolve) => server.close(() => resolve()))
-    // `close` waits for every socket to finish, and a task stream holds one open for as long
-    // as the App watches it, so waiting first and cutting afterwards never returned here.
+    // Cut held SSE connections after a short grace period so shutdown never hangs.
     const grace = setTimeout(() => server.closeAllConnections(), 1_000)
     grace.unref()
     await closing
@@ -374,17 +418,13 @@ export class ApiServer {
       this.#json(res, 404, { error: "未知的 API 路径" })
       return
     }
-    // Authorize before the failure budget is consulted. Behind nginx every phone shares one
-    // socket address, and this limiter is keyed on it, so a block earned by one stale-token
-    // device used to refuse the devices holding the right token: the App went silent for five
-    // minutes and re-scanning the QR changed nothing, because the correct answer was being
-    // rejected for somebody else's failures. Wrong tokens still pay the full budget.
+    // Authorize before consulting the failure budget so shared reverse-proxy IPs stay reachable.
     const rawSegments = url.pathname.slice(API_PREFIX.length).split("/").filter(Boolean)
     if ((req.method ?? "").toUpperCase() === "POST" && rawSegments[0] === "hooks" && rawSegments[1] && rawSegments[2] === "trigger" && rawSegments.length === 3) {
       await handleInboundWebhookTrigger({ ...this.#webhookDeps(), authLimit: this.#authLimit, json: (r, s, b, h) => this.#json(r, s, b, h) }, req, res, rawSegments[1], client)
       return
     }
-    if (this.#authorized(req)) {
+    if (this.#authorized(req, rawSegments[0] === "browser")) {
       this.#authLimit.recordSuccess(client)
     } else {
       const limit = this.#authLimit.check(client)
@@ -437,13 +477,15 @@ export class ApiServer {
     }
   }
 
-  #authorized(req: IncomingMessage): boolean {
+  #authorized(req: IncomingMessage, allowBrowserToken = false): boolean {
     const header = req.headers.authorization
     if (!header?.startsWith("Bearer ")) return false
     const provided = Buffer.from(header.slice("Bearer ".length).trim())
     const expected = Buffer.from(this.#token)
-    if (provided.length !== expected.length) return false
-    return timingSafeEqual(provided, expected)
+    if (provided.length === expected.length && timingSafeEqual(provided, expected)) return true
+    if (!allowBrowserToken) return false
+    const scoped = Buffer.from(this.#browserToken)
+    return provided.length === scoped.length && timingSafeEqual(provided, scoped)
   }
 
   async #route(ctx: ApiRequestContext): Promise<void> {
@@ -479,36 +521,7 @@ export class ApiServer {
     }
 
     if (resource === "info" && method === "GET") {
-      const engine = this.#opts.store.getEngine(this.appKey)
-      const session = this.#sessionView()
-      const ownerChatId = this.ownerChatId
-      this.#json(ctx.res, 200, {
-        version: this.#opts.version ?? null,
-        timezone: this.#opts.timezone(),
-        engine,
-        engineLabel: this.#opts.agents.registry.label(engine),
-        model: session.model ?? null,
-        sessionId: engine === "opencode" ? (this.#opts.store.get(this.appKey) ?? null) : null,
-        cliSessionId: engine === "opencode" ? null : (this.#opts.store.getCliSession(this.appKey, engine) ?? null),
-        workDir: this.#opts.agents.workDir(this.appKey),
-        chatId: ownerChatId ?? null,
-        userId: this.ownerUserId ?? this.ownerChatId ?? null,
-        // A bound chat is the preferred target; an App-only deployment keeps the notice in
-        // the App mailbox (APP_CHAT_ID) and hands it over the next time the App opens.
-        automation: {
-          available: Boolean(ownerChatId) || this.#opts.cfg.api.enabled,
-          reason: Boolean(ownerChatId) || this.#opts.cfg.api.enabled
-            ? null
-            : "提醒和定时任务需要一个推送目标：请先在 Telegram 或飞书私聊 Bot 发送 /start，或开启 API_ENABLED 供 App 收取。",
-        },
-        api: {
-          enabled: this.#opts.cfg.api.enabled,
-          bind: this.#opts.cfg.api.bind,
-          port: this.#opts.cfg.api.port,
-          // The token itself was used to authenticate this request; never echo it back
-          tokenConfigured: true,
-        },
-      })
+      this.#json(ctx.res, 200, buildInfoView(this.#helperDeps()))
       return
     }
 
@@ -655,12 +668,24 @@ export class ApiServer {
     if (resource === "usage" || resource === "history" || resource === "export") { await routeUsageHistoryApi(this.#personalDeps(), ctx, resource, id); return }
     if (resource === "reminders") { await this.#routeReminders(ctx, id, action); return }
     if (resource === "schedules") { await this.#routeSchedules(ctx, id, action); return }
-    if (resource === "approvals") {
-      await routeApprovals({ approvals: this.#approvals, readJsonBody: (r) => this.#readJsonBody(r), json: (r, s, b) => this.#json(r, s, b) }, ctx, id, action)
-      return
-    }
-    if (resource === "hooks") {
-      await routeWebhooks({ ...this.#webhookDeps(), readJsonBody: (r) => this.#readJsonBody(r), json: (r, s, b) => this.#json(r, s, b) }, ctx, id, action)
+    if (resource === "approvals") { await routeApprovals({ approvals: this.#approvals, readJsonBody: (r) => this.#readJsonBody(r), json: (r, s, b) => this.#json(r, s, b) }, ctx, id, action); return }
+    if (resource === "hooks") { await routeWebhooks({ ...this.#webhookDeps(), readJsonBody: (r) => this.#readJsonBody(r), json: (r, s, b) => this.#json(r, s, b) }, ctx, id, action); return }
+    if (resource === "freeze") { await routeFreeze(this.#freeze, ctx, (r) => this.#readJsonBody(r), (r, s, b) => this.#json(r, s, b)); return }
+    if (
+      resource === "browser" &&
+      (await routeBrowser(
+        {
+          browser: this.#browser,
+          appKey: this.appKey,
+          readJsonBody: (r) => this.#readJsonBody(r),
+          json: (r, s, b) => this.#json(r, s, b),
+          encryptStream: this.#encKey ? (plain) => encryptPayload(this.#encKey!, plain) : undefined,
+        },
+        ctx,
+        id,
+        action,
+      ))
+    ) {
       return
     }
     if (resource === "status" && method === "GET") { this.#json(ctx.res, 200, await this.#statusView()); return }
@@ -932,278 +957,64 @@ export class ApiServer {
     await routePeers(this.#personalDeps(), ctx, id)
   }
 
-  /** Copies engine, model and working directory from another session onto this one. */
-  #adoptSession(from: string): string[] {
-    const store = this.#opts.store
-    const changed: string[] = []
-    const engine = store.getEngine(from)
-    if (store.getEngine(this.appKey) !== engine) {
-      store.setEngine(this.appKey, engine)
-      changed.push(`引擎切换为 ${this.#opts.agents.registry.label(engine)}`)
+  #helperDeps(): ApiSessionHelperDeps {
+    return {
+      appKey: this.appKey,
+      cfg: this.#opts.cfg,
+      store: this.#opts.store,
+      agents: this.#opts.agents,
+      oc: this.#opts.oc,
+      models: this.#opts.models,
+      agentModels: this.#agentModels,
+      customModels: this.#opts.customModels,
+      usage: this.#opts.usage,
+      taskManager: this.#taskManager,
+      ops: this.#opts.ops,
+      freeze: this.#freeze,
+      version: this.#opts.version,
+      timezone: () => this.#opts.timezone(),
+      ownerChatId: () => this.ownerChatId,
+      ownerUserId: () => this.ownerUserId,
+      requireIdle: (what) => this.#requireIdle(what),
     }
-    if (engine === "opencode") {
-      const model = store.getModel(from)
-      const own = store.getModel(this.appKey)
-      if (model?.modelID !== own?.modelID || model?.providerID !== own?.providerID) {
-        if (model) store.setModel(this.appKey, model)
-        else store.clearModel(this.appKey)
-        changed.push(model ? `模型 ${model.label}` : "清除模型选择")
-      }
-    } else {
-      const model = store.getCliModel(from, engine) ?? ""
-      if (model !== (store.getCliModel(this.appKey, engine) ?? "")) {
-        store.setCliModel(this.appKey, engine, model)
-        changed.push(model ? `模型 ${this.#opts.agents.registry.modelLabel(engine, model)}` : "清除该引擎的模型选择")
-      }
-    }
-    // Copy what the other session really runs in, which `workDir` already resolved to an
-    // existing directory — a deleted repo dir must not become this session's setting too.
-    const sourceDir = this.#opts.agents.workDir(from)
-    if (sourceDir !== this.#opts.agents.workDir(this.appKey)) {
-      this.#opts.store.setDir(this.appKey, sourceDir)
-      // Another directory means another repository, so a CLI session cannot carry over
-      this.#resetCliSessions()
-      changed.push(`工作目录 ${sourceDir}`)
-    }
-    return changed
   }
 
-  /** Like #adoptSession, plus carries over the live engine session id and title for seamless handoff. */
+  #adoptSession(from: string): string[] {
+    return adoptSessionState(this.#helperDeps(), from)
+  }
+
   #handoffSession(from: string): string[] {
-    const changed = this.#adoptSession(from)
-    const store = this.#opts.store
-    const engine = store.getEngine(from)
-    if (engine === "opencode") {
-      const sid = store.get(from)
-      if (sid && store.get(this.appKey) !== sid) {
-        store.set(this.appKey, sid)
-        changed.push("延续 OpenCode 上下文")
-      }
-    } else {
-      const sid = store.getCliSession(from, engine)
-      if (sid && store.getCliSession(this.appKey, engine) !== sid) {
-        store.setCliSession(this.appKey, engine, sid)
-        changed.push(`延续 ${this.#opts.agents.registry.label(engine)} 上下文`)
-      }
-    }
-    const title = store.getTitle(from)
-    if (title && !store.getTitle(this.appKey)) store.setTitle(this.appKey, title)
-    return changed
+    return handoffSessionState(this.#helperDeps(), from)
   }
 
   #resetCliSessions(): void {
-    for (const profile of this.#opts.agents.registry.list()) {
-      this.#opts.store.clearCliSession(this.appKey, profile.id)
-    }
+    resetAllCliSessions(this.#helperDeps())
   }
 
-  /** Session state for any key, so the App can also read the Telegram side. */
   #sessionView(key = this.appKey): Record<string, unknown> {
-    const engine = this.#opts.store.getEngine(key)
-    const profile = this.#opts.agents.registry.get(engine)
-    const view: Record<string, unknown> = {
-      key,
-      engine,
-      engineLabel: this.#opts.agents.registry.label(engine),
-      engineInstalled: engine === "opencode" ? true : Boolean(profile && this.#opts.agents.registry.binPath(profile)),
-      timezone: this.#opts.timezone(),
-    }
-    if (engine === "opencode") {
-      const model = resolveOpencodeModel(this.#opts.store, key)
-      view.model = model?.label
-      view.modelRef = model
-      view.hasSession = Boolean(this.#opts.store.get(key))
-    } else {
-      const model = this.#opts.store.getCliModel(key, engine)
-      view.model = model
-        ? this.#opts.agents.registry.modelLabel(engine, model)
-        : profile?.supportsModel
-          ? "由 CLI 决定"
-          : "CLI 固定"
-      view.hasSession = Boolean(this.#opts.store.getCliSession(key, engine))
-      view.workDir = this.#opts.agents.workDir(key)
-    }
-    return view
-  }
-
-  async #resetSession(): Promise<void> {
-    const engine = this.#opts.store.getEngine(this.appKey)
-    if (engine === "opencode") {
-      const old = this.#opts.store.get(this.appKey)
-      if (old) {
-        await this.#opts.oc.deleteSession(old).catch(() => {})
-        this.#opts.store.clearSession(this.appKey)
-      }
-    } else {
-      this.#opts.store.clearCliSession(this.appKey, engine)
-    }
+    return buildSessionView(this.#helperDeps(), key)
   }
 
   async #routeAgentAction(ctx: ApiRequestContext, rawId: string, action: string | undefined): Promise<void> {
     return this.#agentActions.route(ctx, rawId, action)
   }
 
-  // Engine/model views moved to apiPersonal.ts (agentsView/modelsView/agentView).
-
-  /**
-   * Applies `POST /model`, with the semantics Telegram already had: a word naming a real
-   * model wins, otherwise a reset word drops the session's own pick, and any change drops
-   * the context so the previous model never keeps answering under the new one.
-   * Telegram refuses the whole panel while a job runs (deleting its session would fail it),
-   * so the guard comes before even the "已经是当前模型" answer.
-   */
   async #applyModel(raw: string, forceReset = false): Promise<string> {
-    this.#requireIdle("切换模型")
-    const engine = this.#opts.store.getEngine(this.appKey)
-    const word = raw.trim().toLowerCase()
-    let catalog: Awaited<ReturnType<AgentModelCatalog["list"]>> | undefined
-    if (engine !== "opencode") {
-      const live = await this.#agentModels.list(engine)
-      // A hand-added model must be selectable here too, not only visible in the panel
-      catalog = { ...live, models: mergeCustomModels(live.models, this.#opts.customModels.list(engine)) }
-    }
-    // Non-strict CLI profiles take any string as a model id, so only a model the engine
-    // really declares (live or explicitly configured) may shadow the reset keyword.
-    const declared =
-      engine === "opencode"
-        ? resolveModelKey(word) !== undefined
-        : this.#agentModels.declares(engine, word) ||
-          Boolean(this.#opts.agents.registry.get(engine)?.models?.some((m) =>
-            [m.id, m.label, ...(m.aliases ?? [])].some((value) => value.toLowerCase() === word),
-          ))
-    if (forceReset || (!declared && isModelResetWord(word))) {
-      return engine === "opencode" ? this.#clearOpenCodeModel() : this.#clearCliModel(engine)
-    }
-    if (engine === "opencode") {
-      let info: ModelInfo
-      try {
-        info = this.#opts.models.resolveModel(raw)
-      } catch (err) {
-        throw new ApiError(400, err instanceof Error ? err.message : "无法识别的模型")
-      }
-      const current = resolveOpencodeModel(this.#opts.store, this.appKey)
-      if (current?.providerID === info.providerID && current.modelID === info.modelID) {
-        return `当前已经是 ${info.label}，无需切换，会话上下文保持不变`
-      }
-      this.#opts.store.setModel(this.appKey, { providerID: info.providerID, modelID: info.modelID, label: info.label })
-      await this.#resetSession()
-      return `模型已切换为 ${info.label}（会话上下文已重置）`
-    }
-    // The live catalog has already been fetched above, so a reset word check uses the
-    // same rows the Discord/App panel will show instead of a bundled legacy list.
-    const resolved =
-      this.#agentModels.resolve(engine, raw) ??
-      catalog?.models.find((model) =>
-        [model.id, model.label, ...(model.aliases ?? [])].some((value) => value.toLowerCase() === word),
-      )?.id
-    if (!resolved) {
-      const detail = catalog?.hint ? `（${catalog.hint}）` : ""
-      throw new ApiError(400, `未知的模型：${raw}${detail}。可直接发送 /model <模型ID>。`)
-    }
-    const label =
-      catalog?.models.find((model) => model.id === resolved)?.label ??
-      this.#opts.agents.registry.get(engine)?.models?.find((model) => model.id === resolved)?.label ??
-      this.#agentModels.label(engine, resolved)
-    const current = this.#opts.store.getCliModel(this.appKey, engine)
-    if (current === resolved) {
-      return `当前已经是 ${label}，无需切换，会话上下文保持不变`
-    }
-    this.#opts.store.setCliModel(this.appKey, engine, resolved)
-    this.#opts.store.clearCliSession(this.appKey, engine)
-    return `模型已切换为 ${label}（会话上下文已重置）`
+    return applySessionModel(this.#helperDeps(), raw, forceReset)
   }
-
-  /** `/model <reset word>` on OpenCode: false when the session never picked one itself. */
-  async #clearOpenCodeModel(): Promise<string> {
-    if (!this.#opts.store.clearModel(this.appKey)) return "本会话没有独立的模型选择，当前由 OpenCode 自身配置决定"
-    await this.#resetSession()
-    return "已取消本会话的模型选择，之后由 OpenCode 自身配置决定模型（会话上下文已重置）"
-  }
-
-  /** `/model <reset word>` on a CLI engine, mirroring Telegram's own selection drop. */
-  #clearCliModel(engine: string): string {
-    const label = this.#opts.agents.registry.label(engine)
-    if (!this.#opts.store.getCliModel(this.appKey, engine)) {
-      return `本会话没有独立的模型选择，当前由 ${label} 自身配置决定`
-    }
-    this.#opts.store.setCliModel(this.appKey, engine, "")
-    this.#opts.store.clearCliSession(this.appKey, engine)
-    return `已取消本会话的模型选择，之后由 ${label} 自身配置决定模型（会话上下文已重置）`
-  }
-
-  // Wire views for reminders/schedules moved to apiPersonal.ts (publicReminder/publicSchedule).
 
   async #statusView(): Promise<Record<string, unknown>> {
-    const usage = this.#opts.usage.summary(this.appKey)
-    const pending = this.#taskManager.activeTasks()
-    return {
-      uptimeMs: Math.round(process.uptime() * 1000),
-      version: this.#opts.version,
-      timezone: this.#opts.timezone(),
-      engine: this.#opts.store.getEngine(this.appKey),
-      usageToday: usage.today,
-      opencodeReachable: await this.#opts.oc.health(),
-      activeTask: pending[0] ? this.#taskManager.view(pending[0]) : undefined,
-      // `tasksTotal` also covers finished rows the map still keeps for retry and SSE,
-      // so a client that wants queue depth needs `tasksActive` rather than reading into it.
-      tasksTotal: this.#taskManager.total,
-      tasksActive: pending.length,
-    }
+    return buildStatusView(this.#helperDeps())
   }
 
   async #readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-    const encKey = this.#bodyKeys.get(req)
-    // requestTimeout is 0 so a slow phone can finish a large upload, which also means nothing
-    // else stops a client from streaming an endless body into memory. Large files belong in
-    // the multipart route, which streams to disk; a JSON body only has to fit the base64 case.
-    const limit = this.#opts.maxJsonBodyBytes ?? defaultJsonBodyLimit(this.#opts.cfg.maxMediaBytes)
-    const tooLarge = (): ApiError =>
-      new ApiError(413, `请求体超过 ${Math.round(limit / 1024 / 1024)}MB 上限；大文件请用 multipart 上传`)
-    const declared = Number(req.headers["content-length"])
-    if (Number.isFinite(declared) && declared > limit) {
-      // Answer without reading; the 413 carries connection: close (see #json) so the unread
-      // body is dropped with the socket instead of being parsed as the next request
-      throw tooLarge()
-    }
-    const chunks: Buffer[] = []
-    let size = 0
-    for await (const chunk of req) {
-      const data = chunk as Buffer
-      size += data.byteLength
-      if (size > limit) {
-        // Stop buffering at once; the 413 closes the connection behind it
-        req.pause()
-        throw tooLarge()
-      }
-      chunks.push(data)
-    }
-    if (chunks.length === 0) return {}
-    const raw = Buffer.concat(chunks)
-
-    const parseObject = (text: string): Record<string, unknown> => {
-      try {
-        const parsed: unknown = JSON.parse(text)
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>
-        throw new ApiError(400, "请求体必须是 JSON 对象")
-      } catch (err) {
-        if (err instanceof ApiError) throw err
-        throw new ApiError(400, "请求体不是合法的 JSON")
-      }
-    }
-    if (encKey) {
-      let inner: string
-      try {
-        inner = decryptPayload(encKey, raw.toString("utf8"))
-      } catch (err) {
-        // An unreadable body means the peer holds a different key (the bot rotated
-        // API_ENCRYPTION or the App re-scanned): encrypting the explanation with our
-        // current key would hide the one message that tells the user to re-pair.
-        this.#keyMismatch.add(req)
-        throw new ApiError(400, `解密请求体失败：${(err as Error).message}。若服务器刚更换过加密密钥，请在 App 设置里清空密钥或重新扫码。`)
-      }
-      return parseObject(inner)
-    }
-    return parseObject(raw.toString("utf8"))
+    return readApiJsonBody(req, {
+      encKey: this.#bodyKeys.get(req),
+      limit: this.#opts.maxJsonBodyBytes ?? defaultJsonBodyLimit(this.#opts.cfg.maxMediaBytes),
+      onKeyMismatch: (r) => {
+        this.#keyMismatch.add(r)
+      },
+    })
   }
 
   #json(
@@ -1212,34 +1023,11 @@ export class ApiServer {
     body: unknown,
     extraHeaders: Record<string, string> = {},
   ): void {
-    let payload = JSON.stringify(body)
-    const encKey =
-      res.req && this.#keyMismatch.has(res.req) ? undefined : this.#resKeys.get(res)
-    const headers: Record<string, string | number> = {
-      "content-type": "application/json; charset=utf-8",
-      // API responses can carry the pairing/token state and task text.
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-      "x-frame-options": "DENY",
-      "referrer-policy": "no-referrer",
-      "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
-      // A rejected oversize body is left unread on the socket; closing it is the only way
-      // to keep those bytes from being read as the next request on a kept-alive connection
-      ...(status === 413 ? { connection: "close" } : {}),
-      ...extraHeaders,
-    }
-    if (encKey) {
-      payload = encryptPayload(encKey, payload)
-      headers[ENC_HEADER] = ENC_VERSION
-    }
-    let bytes = Buffer.from(payload)
-    if (this.#gzipResponses.has(res) && bytes.byteLength >= 1024) {
-      bytes = gzipSync(bytes)
-      headers["content-encoding"] = "gzip"
-      headers["vary"] = "Accept-Encoding"
-    }
-    headers["content-length"] = bytes.byteLength
-    res.writeHead(status, headers)
-    res.end(bytes)
+    const encKey = res.req && this.#keyMismatch.has(res.req) ? undefined : this.#resKeys.get(res)
+    writeApiJsonResponse(res, status, body, {
+      encKey,
+      gzip: this.#gzipResponses.has(res),
+      extraHeaders,
+    })
   }
 }

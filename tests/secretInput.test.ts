@@ -223,10 +223,10 @@ test("the App endpoint stores a requested secret and queues the continuation onc
   const vault = new SecretVault(tmp(), log)
   configureSecretVault(vault)
   try {
-    const submitted: Array<{ text: string; engine?: string }> = []
+    const submitted: Array<{ text: string; engine?: string; mode?: string }> = []
     const host = {
-      submit: async (text: string, engine?: string) => {
-        submitted.push({ text, engine })
+      submit: async (text: string, engine?: string, _model?: string, mode?: string) => {
+        submitted.push({ text, engine, mode })
         return { id: "t2", key: "api:app", status: "queued", text, engine: engine ?? "opencode", createdAt: 1 } as ApiTask
       },
       view: (task: ApiTask) => ({ id: task.id, status: task.status, text: task.text, engine: task.engine, createdAt: task.createdAt }),
@@ -235,6 +235,7 @@ test("the App endpoint stores a requested secret and queues the continuation onc
       id: "t1",
       key: "api:app",
       status: "done",
+      mode: "run",
       text: "推送代码",
       engine: "codex",
       autoEngine: false,
@@ -248,6 +249,7 @@ test("the App endpoint stores a requested secret and queues the continuation onc
     const done = await provideTaskSecret(host, task, "OTHER_KEY", "other-value-123")
     assert.equal(done.task?.id, "t2")
     assert.equal(submitted[0]?.engine, "codex", "the continuation stays on the task's engine")
+    assert.equal(submitted[0]?.mode, "run", "the continuation stays in the original task mode")
     assert.doesNotMatch(submitted[0]!.text, new RegExp(TOKEN))
     assert.deepEqual(Object.keys(vault.env("api:app")).sort(), ["GITHUB_TOKEN", "OTHER_KEY"])
   } finally {

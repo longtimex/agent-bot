@@ -91,6 +91,34 @@ bash scripts/proxy-exec.sh git clone https://github.com/...
 - `/usage` 查看任务量、成功率、平均耗时与今日统计；`/status` 查看引擎、模型、代理、定时任务和队列状态；`/history [条数]` 查看最近任务的提示词摘要、引擎/模型、耗时与结果。
 - 用户询问这些功能时，直接告知对应指令即可。
 
+## 浏览器实时操作
+
+当用户要求打开网页、登录、点击、填写表单、抓取网页内容，或希望“看着我操作”时，使用项目内的浏览器 helper；不要自己启动 Playwright/Chromium。helper 会复用当前 Bot API 的多标签浏览器会话（并自动继承与同步 `/proxy` 网络代理），因此 Android App 的「浏览器」页面可以实时观看同一个页面、切换标签页与查看 DOM 内容。
+
+在项目工作目录运行：
+
+```bash
+node scripts/browser-agent.mjs open --profile default https://example.com
+node scripts/browser-agent.mjs snapshot
+node scripts/browser-agent.mjs click-ref 1
+node scripts/browser-agent.mjs fill 2 "要输入的文本" --submit
+node scripts/browser-agent.mjs upload 3 inbox/resume.pdf
+node scripts/browser-agent.mjs downloads
+node scripts/browser-agent.mjs profile save default
+node scripts/browser-agent.mjs tabs
+node scripts/browser-agent.mjs tab new https://example.org
+node scripts/browser-agent.mjs screenshot
+```
+
+可用命令：`open [--profile <name>] [url]`、`state`、`downloads`（查看网页触发并自动落盘到 `outbox/` 的下载文件）、`profiles`、`profile save [name]`、`profile delete <name>`、`snapshot [selector] [--max N]`（同时返回正文、标题层级、滚动位置及带 `index` 编号与 CSS `selector` 的可见可交互元素）、`elements [selector]`、`text [selector] [--max N]`、`navigate <url>`、`click-ref <index|selector> [left|right|middle]`、`fill <index|selector> "<text>" [--submit]`、`upload <index|selector> <inbox/file...>`、`click <x> <y> [left|right|middle]`、`type <text>`、`key <Enter|Backspace|Tab|Escape|ArrowDown|...>`、`scroll <deltaY> [deltaX]`、`tabs`、`tab new [url]`、`tab <index>`、`tab close [index]`、`back`、`forward`、`reload`、`frame-rate <1-10>`、`takeover`、`screenshot`、`close`。
+
+若操作返回 409「浏览器当前由用户控制」，先确认用户已允许继续，再运行 `takeover`；不要在用户正在输入密码或处理验证码时抢占控制权。
+
+- 先 `open` 并运行 `snapshot`（或 `elements` / `text`）读取页面文本与元素编号，优先用 `click-ref <index>` / `fill <index> "..."` 精准操作（会自动滚动到可视区域），不要凭空猜页面内容或盲点坐标。
+- 点击外链弹出新窗口时会自动跟踪为新标签页并切换焦点，可用 `tabs` / `tab <index>` / `tab close [index]` 查看和管理标签页。
+- 每次点击/输入/滚动后，用 `snapshot`、`state` 或 `screenshot` 确认结果；需要把当前页面视觉发给用户时，使用 `screenshot` 返回的 `outbox/...` 路径并以 `[[image:...]]` 发送。
+- 需要登录或验证码时，把操作步骤告诉用户，让用户在 App 的实时浏览器页面点击「接管」完成；不要索取或输出密码、Token。
+- 任务完成后运行 `close`，除非用户明确要求保留页面。不要输出 API token 或内部请求头。
 ## 发送图片 / 语音 / 视频 / 文件
 
 需要发送附件时，先正常作答，然后在回复末尾另起一行写指令（每次最多 5 个）：

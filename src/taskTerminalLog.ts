@@ -22,7 +22,7 @@ export function logApiTaskTerminal(
   const code: ApiTaskErrorCode | "-" = task.errorCode ?? (outcome === "ok" ? "-" : classifyTaskError(detail ?? ""))
   const exit = detail ? errorExitCode(detail) : undefined
   const reason = detail
-    ? redactSecrets(detail).replace(/\s+/g, " ").slice(0, 300)
+    ? redactSecrets(deps.mask?.(detail) ?? detail).replace(/\s+/g, " ").slice(0, 300)
     : task.engineNote ?? "-"
   const line =
     `task=${task.id} engine=${task.engine} session=${deps.session(task.engine) ?? "-"} outcome=${outcome} ` +

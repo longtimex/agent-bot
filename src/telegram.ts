@@ -22,13 +22,13 @@ import { clip, escapeMarkdown, pruneChatState, type Panel } from "./messages.js"
 export { pruneChatState }
 export { parseProviderAdd } from "./ccCommands.js"
 import { ModelAdmin } from "./modelAdmin.js"
-import { AgentCliService, whichSync } from "./agentCli.js"
+import { AgentCliService } from "./agentCli.js"
 import { AgentCliInstaller } from "./agentInstaller.js"
 import { AgentModelCatalog } from "./agentModelCatalog.js"
 import { appVersion } from "./version.js"
 import type { ModelInfo } from "./models.js"
-import { callEngine, type EngineCallDeps } from "./engineCall.js"
-import { OpencodeHealth, resolveUsableEngine } from "./engineFallback.js"
+import type { EngineCallDeps } from "./engineCall.js"
+import { OpencodeHealth } from "./engineFallback.js"
 import { ChatTaskOutcomeRecorder, chatTaskOutcomeRecorder } from "./telegramTaskOutcome.js"
 import { resolveEncKey, resolvePairingUrl } from "./api.js"
 import { ApprovalManager, configureApprovalManager } from "./approvals.js"
@@ -36,16 +36,17 @@ import { WebhookStore } from "./webhooks.js"
 import { executeWebhook } from "./apiWebhooks.js"
 import { TelegramApprovalCommands } from "./telegramApprovalCommands.js"
 import { TelegramWebhookCommands } from "./telegramWebhookCommands.js"
+import { activeFreezeController } from "./freeze.js"
+import { buildResumePrompt, type TaskCheckpoint } from "./taskControl.js"
 import { Opencode, type PromptFile } from "./opencode.js"
 import { OpsService } from "./ops.js"
-import { ProgressTracker } from "./progress.js"
 import { ProxyService } from "./proxy.js"
 import { describeRepeat, ReminderService, type Reminder } from "./reminders.js"
 import { scheduleTargetLabel, ScheduleService, type ScheduledTask } from "./scheduler.js"
 import type { BackendEngine, SessionStore } from "./store.js"
 import { UsageStore, type UsageOutcome } from "./usage.js"
 import { UsageBudgetStore } from "./usageBudget.js"
-import { configureModelPricing, type TokenUsage } from "./tokenUsage.js"
+import { configureModelPricing } from "./tokenUsage.js"
 import { DailyReportService } from "./usageReport.js"
 import {
   USER_ID_RE,
@@ -67,6 +68,7 @@ import { TelegramWorkspaceCommands } from "./telegramWorkspaceCommands.js"
 import { ChatTranscriptStore } from "./chatTranscript.js"
 import { handlePanelCallback, type PanelCallbackDeps } from "./telegramPanelCallbacks.js"
 import { handleQueueButton, TelegramJobJournal } from "./telegramJobQueue.js"
+import { runTelegramJob } from "./telegramJobRunner.js"
 import { TelegramSecretInput } from "./telegramSecretInput.js"
 import { maskSecretValues } from "./secretVault.js"
 import { SessionArchiveStore } from "./sessionArchive.js"
@@ -88,7 +90,6 @@ import {
   resolveOwnerUserId,
 } from "./telegramChannel.js"
 export { startupNoticeText } from "./telegramSupport.js"
-const MAX_INPUT_LENGTH = 12_000
 const MAX_PENDING = 4
 const SHUTDOWN_DRAIN_MS = 3_000
 /** Reconnect attempts after a transport failure to api.telegram.org: 5s, 10s, 20s… capped. */
@@ -131,6 +132,15 @@ export interface Job {
   cliModel?: string
   /** Prompt captured when a queued /retry was submitted; the live last-prompt may change. */
   retryOf?: { text: string; attachments?: AttachmentDescriptor[] }
+  /** Read-only OpenCode preview; CLI engines are rejected by the server. */
+  dryRun?: boolean
+  /** User/global freeze requested for the active run. */
+  pauseRequested?: boolean
+  paused?: boolean
+  pausedAt?: number
+  resumeText?: string
+  resumeCount?: number
+  checkpoint?: TaskCheckpoint
   onOutcome?: (outcome: UsageOutcome) => void
 }
 
@@ -155,6 +165,9 @@ export class TelegramBridge {
   readonly #generation = new Map<string, number>()
   readonly #cancels = new Map<string, AbortController>()
   readonly #runningSince = new Map<string, number>()
+  readonly #activeJobs = new Map<string, Job>()
+  readonly #pausedJobs = new Map<string, Job[]>()
+  #frozenReason?: string
   readonly #lastPrompts = new Map<string, { text: string; attachments?: AttachmentDescriptor[] }>()
   /** Prompt behind each failure card's 重试 button, keyed by the failed job id. */
   readonly #retryPrompts = new Map<string, { key: string; text: string; attachments?: AttachmentDescriptor[] }>()
@@ -298,6 +311,12 @@ export class TelegramBridge {
     this.#usage = new UsageStore(resolve(cfg.dataDir, "usage.json"), log, this.#timezone)
     this.#history = new TaskHistoryStore(resolve(cfg.dataDir, "history.json"), log)
     this.#jobs = new TelegramJobJournal(resolve(cfg.dataDir, "queued-jobs.json"), log)
+    const initialFreeze = activeFreezeController()
+    this.#frozenReason = initialFreeze?.status.active ? (initialFreeze.status.reason ?? "全局冻结") : undefined
+    initialFreeze?.onFreeze((status) => {
+      this.#frozenReason = status.active ? (status.reason ?? "全局冻结") : undefined
+      if (status.active) this.#freezeAll(status.reason ?? "全局冻结")
+    })
     this.#secretInput = new TelegramSecretInput({
       bot: this.#bot, log, sessionKey: (chatId) => this.#sessionKey(chatId), isFeishu: (chatId) => channelOfChatId(chatId, this.#channel) === "feishu",
       enqueue: (job) => this.#enqueue({ ...job, generation: this.#generation.get(job.key) ?? 0 }),
@@ -756,6 +775,11 @@ export class TelegramBridge {
         enqueue: (job) => this.#enqueue({ ...job, generation: this.#generation.get(job.key) ?? 0 }),
         send: (chatId, text) => this.#sendTextMessage(chatId, text),
         remember: (key, prompt) => this.#lastPrompts.set(key, prompt),
+        restorePaused: (job) => {
+          const queue = this.#pausedJobs.get(job.key) ?? []
+          queue.push({ ...job, generation: this.#generation.get(job.key) ?? 0, paused: true })
+          this.#pausedJobs.set(job.key, queue)
+        },
       }, Date.now(), match)
     }
     // Feishu has no owner chat until its first whitelisted private message
@@ -908,6 +932,52 @@ export class TelegramBridge {
 
       // Control commands bypass the per-chat queue, otherwise they wait for the running task
       const { command, arg } = parseBotCommand(text)
+
+      if ((command === "/freeze" || command === "/unfreeze") && this.ownerUserId !== userId) {
+        await this.#sendTextMessage(chatId, "⛔ 只有 Bot owner 可以切换全局冻结。")
+        return
+      }
+
+      if (command === "/freeze") {
+        const freeze = activeFreezeController()
+        if (!freeze) { await this.#sendTextMessage(chatId, "当前运行环境未启用全局冻结。"); return }
+        try {
+          const state = freeze.freeze(arg || "Telegram 应急冻结")
+          await this.#sendTextMessage(chatId, `🧊 已全局冻结：${escapeMarkdown(state.reason ?? "应急冻结")}。运行中任务会保存检查点；发送 /unfreeze 解除。`)
+        } catch (err) {
+          await this.#sendTextMessage(chatId, `❌ 全局冻结保存失败：${escapeMarkdown(err instanceof Error ? err.message : String(err))}`)
+        }
+        return
+      }
+      if (command === "/unfreeze") {
+        const freeze = activeFreezeController()
+        if (!freeze) { await this.#sendTextMessage(chatId, "当前运行环境未启用全局冻结。"); return }
+        try {
+          freeze.unfreeze()
+          await this.#sendTextMessage(chatId, "✅ 已解除全局冻结。已暂停任务不会自动重跑，请用 /resume 逐个继续。")
+        } catch (err) {
+          await this.#sendTextMessage(chatId, `❌ 解除冻结保存失败：${escapeMarkdown(err instanceof Error ? err.message : String(err))}`)
+        }
+        return
+      }
+      if (command === "/pause") { await this.#handlePause(chatId, key); return }
+      if (command === "/resume") { await this.#handleResume(chatId, key); return }
+      if (command === "/browser") {
+        await this.#sendTextMessage(chatId, "浏览器实时操作只在 Android App 中提供；请打开 App 左侧菜单的「浏览器」。")
+        return
+      }
+      if (command === "/dryrun") {
+        if (!arg) { await this.#sendTextMessage(chatId, "用法：/dryrun <要预演的任务>"); return }
+        if (this.#frozenReason) { await this.#sendTextMessage(chatId, `🧊 系统已全局冻结（${escapeMarkdown(this.#frozenReason)}），请先 /unfreeze。`); return }
+        if (!(await this.#ensureCapacity(chatId, key))) return
+        this.#dispatch({ key, text: arg, chatId, userId, generation: this.#generation.get(key) ?? 0, dryRun: true })
+        await this.#sendTextMessage(chatId, "🧪 已提交只读演练；仅 OpenCode 支持，输出计划而不会修改文件。")
+        return
+      }
+      if (this.#frozenReason && !new Set(["/start", "/menu", "/help", "/status", "/queue", "/stop", "/pause", "/resume"]).has(command)) {
+        await this.#sendTextMessage(chatId, `🧊 系统已全局冻结（${escapeMarkdown(this.#frozenReason)}）。可发送 /unfreeze 解除。`)
+        return
+      }
 
       if (command === "/stop") { await this.#handleStop(chatId, key); return }
       if (command === "/start") { await this.#sendTextMessage(chatId, this.#welcomeText(key, userId), this.#menuKeyboard()); return }
@@ -1324,6 +1394,88 @@ export class TelegramBridge {
     })
   }
 
+  async #handlePause(chatId: number, key: string): Promise<void> {
+    const job = this.#activeJobs.get(key)
+    if (!job) {
+      await this.#sendTextMessage(chatId, "当前没有可暂停的运行中任务。")
+      return
+    }
+    job.pauseRequested = true
+    job.pausedAt = Date.now()
+    job.checkpoint = { pausedAt: job.pausedAt, reason: "用户暂停" }
+    this.#cancels.get(key)?.abort()
+    await this.#sendTextMessage(chatId, "⏸ 正在暂停并保存检查点；完成后发送 /resume 继续。")
+  }
+
+  async #handleResume(chatId: number, key: string): Promise<void> {
+    if (this.#frozenReason) {
+      await this.#sendTextMessage(chatId, `🧊 系统已全局冻结（${escapeMarkdown(this.#frozenReason)}），请先 /unfreeze。`)
+      return
+    }
+    const pausedQueue = this.#pausedJobs.get(key)
+    const paused = pausedQueue?.shift()
+    if (!paused) {
+      await this.#sendTextMessage(chatId, "当前没有已暂停的任务。")
+      return
+    }
+    if ((pausedQueue?.length ?? 0) === 0) this.#pausedJobs.delete(key)
+    const resumeCount = (paused.resumeCount ?? 0) + 1
+    const checkpoint = paused.checkpoint ?? { pausedAt: paused.pausedAt ?? Date.now(), reason: "用户暂停" }
+    const job: Job = {
+      ...paused,
+      id: paused.id,
+      text: buildResumePrompt(paused.text, checkpoint, resumeCount),
+      generation: this.#generation.get(key) ?? 0,
+      paused: false,
+      pauseRequested: false,
+      pausedAt: undefined,
+      resumeText: undefined,
+      resumeCount,
+      checkpoint,
+    }
+    this.#enqueue(job)
+    await this.#sendTextMessage(chatId, `▶️ 已从检查点继续（第 ${resumeCount} 次）。`)
+  }
+
+  #markJobPaused(job: Job, reason: string, partial?: string, progress?: string): void {
+    const now = Date.now()
+    job.paused = true
+    job.pauseRequested = true
+    job.pausedAt = now
+    job.checkpoint = {
+      pausedAt: now,
+      reason,
+      ...(progress ? { progress } : {}),
+      ...(partial ? { partial } : {}),
+    }
+    job.resumeCount ??= 0
+    job.resumeText = buildResumePrompt(job.text, job.checkpoint, job.resumeCount + 1)
+    const queue = this.#pausedJobs.get(job.key) ?? []
+    if (!queue.some((item) => item.id === job.id)) queue.push(job)
+    this.#pausedJobs.set(job.key, queue)
+  }
+
+  #freezeAll(reason: string): void {
+    for (const jobs of this.#pending.values()) {
+      for (const job of jobs) {
+        if (job.dropped || job.paused) continue
+        this.#markJobPaused(job, reason)
+        this.#jobs.finished(job)
+      }
+    }
+    for (const job of this.#activeJobs.values()) {
+      job.pauseRequested = true
+      job.pausedAt = Date.now()
+      job.checkpoint = {
+        pausedAt: job.pausedAt,
+        reason,
+        ...(job.checkpoint?.progress ? { progress: job.checkpoint.progress } : {}),
+        ...(job.checkpoint?.partial ? { partial: job.checkpoint.partial } : {}),
+      }
+      this.#cancels.get(job.key)?.abort()
+    }
+  }
+
   async #handleStop(chatId: number, key: string): Promise<void> {
     this.#generation.set(key, (this.#generation.get(key) ?? 0) + 1)
     const pending = this.#pending.get(key)
@@ -1333,14 +1485,17 @@ export class TelegramBridge {
       this.#pending.delete(key)
     }
     this.#jobs.dropQueued(key)
+    const hadPaused = (this.#pausedJobs.get(key)?.length ?? 0) > 0
+    this.#pausedJobs.delete(key)
+    this.#jobs.dropPaused(key)
     const controller = this.#cancels.get(key)
     if (controller) {
       this.#log.info(`cancel requested [${key}]`)
       controller.abort()
-      const suffix = queued > 0 ? `，排队中的 ${queued} 条消息也已丢弃` : ""
+      const suffix = queued > 0 ? `，排队中的 ${queued} 条消息也已丢弃` : hadPaused ? "，已删除暂停检查点" : ""
       await this.#sendTextMessage(chatId, `🛑 已请求停止当前任务${suffix}。`)
-    } else if (queued > 0) {
-      await this.#sendTextMessage(chatId, `🛑 已丢弃排队中的 ${queued} 条消息。`)
+    } else if (queued > 0 || hadPaused) {
+      await this.#sendTextMessage(chatId, queued > 0 ? `🛑 已丢弃排队中的 ${queued} 条消息${hadPaused ? "，并删除暂停检查点" : ""}。` : "🛑 已删除暂停检查点。")
     } else if (this.#queues.has(key)) {
       // A command job (/cc, /agents install, …) occupies the queue without an
       // abort controller: be honest instead of claiming nothing is running
@@ -1498,265 +1653,56 @@ export class TelegramBridge {
   }
 
   async #process(job: Job): Promise<void> {
-    this.#dequeue(job)
-    if (job.dropped) {
-      // Removed from the queue panel, /stop, or shutdown: never reaches commands or engine
-      this.#log.debug(`dropped queued message [${job.key}] on request`)
-      job.onOutcome?.("cancelled")
-      return
-    }
-    // A /stop bumps the generation; discard queued commands AND prompts from before it.
-    if (job.generation !== (this.#generation.get(job.key) ?? 0)) {
-      this.#log.debug(`dropped stale message [${job.key}]`)
-      job.onOutcome?.("cancelled")
-      return
-    }
-    this.#jobs.started(job)
-    // Scheduled prompts are executed verbatim, even if they start with "/"
-    const parts = job.scheduled ? [] : job.text.split(/\s+/)
-    const rawCommand = parts[0]?.toLowerCase() ?? ""
-    const command = rawCommand.split("@")[0]
-    const arg = parts.slice(1).join(" ").trim()
-
-    if (command === "/start") {
-      await this.#sendTextMessage(job.chatId, this.#welcomeText(job.key, job.userId), this.#menuKeyboard())
-      return
-    }
-
-    if (command === "/help") {
-      await this.#sendTextMessage(job.chatId, HELP, this.#menuKeyboard())
-      return
-    }
-
-    if (command === "/agent") {
-      await this.#handleAgentCommand(job, arg || undefined)
-      return
-    }
-
-    if (command === "/agents") {
-      await this.#handleAgentsCommand(job, arg)
-      return
-    }
-
-    if (isBotCommand(command, "new")) {
-      // Parked rather than deleted, titled by the last prompt: /sessions can switch back to it
-      const title = this.#lastPrompts.get(job.key)?.text.split("\n", 1)[0]?.trim().slice(0, 60)
-      this.approvalManager.clearSessionAllows(job.key)
-      await this.#sendTextMessage(job.chatId, await this.#sessionCommands.newSession(job.key, title || undefined))
-      return
-    }
-
-    if (command === "/id") {
-      const engine = this.#store.getEngine(job.key)
-      const chatLabel = this.#channel?.receiveIdForChat?.(job.chatId) ?? String(job.chatId)
-      const userLabel = this.#channel?.openIdForUser?.(job.userId) ?? String(job.userId)
-      let infoText =
-        `🆔 *会话信息*\n• 聊天 ID: \`${chatLabel}\`\n• 用户 ID: \`${userLabel}\`\n` +
-        `• 当前 Agent: *${escapeMarkdown(this.#agents.registry.label(engine))}*\n` +
-        `• 提醒时区: \`${this.#timezone}\`\n`
-
-      if (engine === "opencode") {
-        const sessionID = this.#store.get(job.key)
-        const currentModel = this.#modelCommands.getCurrentModel(job.key)
-        infoText += `• OpenCode 模型: *${escapeMarkdown(currentModel?.label ?? "由 OpenCode 决定")}*\n• 会话 ID: \`${sessionID || "暂未创建"}\``
-      } else {
-        const profile = this.#agents.registry.get(engine)
-        const sessionID = this.#store.getCliSession(job.key, engine)
-        const model = this.#cliModelLabel(engine, this.#store.getCliModel(job.key, engine))
-        const binPath = profile ? this.#agents.registry.binPath(profile) : undefined
-        infoText +=
-          `• 模型: *${escapeMarkdown(model)}*\n• CLI 会话: \`${sessionID || "暂未创建"}\`\n` +
-          `• 可执行文件: ${binPath ? `\`${escapeMarkdown(binPath)}\`` : "_未安装_"}\n` +
-          `• 工作目录: \`${escapeMarkdown(this.#agents.workDir(job.key))}\`（\`/dir\` 可修改）`
-      }
-      await this.#sendTextMessage(job.chatId, infoText)
-      return
-    }
-
-    if (command === "/api") {
-      await this.#handleApiInfo(job.chatId)
-      return
-    }
-
-    if (command === "/dir") {
-      await this.#handleDirCommand(job, arg || undefined)
-      return
-    }
-
-    if (command === "/model") {
-      await this.#handleModelCommand(job, arg || undefined)
-      return
-    }
-
-    if (command === "/magpie") {
-      // Every magpie call shells out to the CLI; keep the update loop free for other chats.
-      this.#offLoop(job.chatId, "magpie 操作", () => this.#magpieCommands.handleCommand(job.chatId, job.key, arg))
-      return
-    }
-
-    if (command === "/cc") {
-      await this.#ccCommands.handleCommand(job.chatId, job.key, arg)
-      return
-    }
-
-    if (command === "/retry") {
-      // Prefer the snapshot taken when the /retry was queued: a task that finished
-      // in the meantime must not steal the retry target
-      const last = job.retryOf ?? this.#lastPrompts.get(job.key)
-      if (!last) {
-        await this.#sendTextMessage(job.chatId, "⚠️ 还没有可重试的任务。")
-        return
-      }
-      await this.#sendTextMessage(job.chatId, "🔁 已重新提交上一条任务。")
-      await this.#process({ ...job, text: last.text, attachments: last.attachments })
-      return
-    }
-
-    if (job.text.length > MAX_INPUT_LENGTH) {
-      await this.#sendTextMessage(job.chatId, `⚠️ 消息太长了（上限 ${MAX_INPUT_LENGTH} 字），请分段发送。`)
-      job.onOutcome?.("failed")
-      return
-    }
-
-    // User-defined /name shortcuts expand here (after the built-in commands all
-    // missed), so an alias may itself point at a command; scheduled prompts stay verbatim
-    if (!job.scheduled) {
-      for (let depth = 0; depth < 3; depth++) {
-        const first = job.text.split(/\s+/, 1)[0] ?? ""
-        if (!/^\/[a-z][a-z0-9_]*$/i.test(first)) break
-        const expansion = this.#aliases.expand(job.chatId, first.slice(1))
-        if (!expansion) break
-        const rest = job.text.slice(first.length).trim()
-        this.#log.debug(`alias ${first} expanded [${job.key}]`)
-        job = { ...job, text: rest ? `${expansion} ${rest}` : expansion }
-      }
-    }
-
-    // A scheduled prompt is not something the user typed, so /retry must not replay it
-    if (!job.scheduled) {
-      this.#lastPrompts.set(job.key, { text: job.text, attachments: job.attachments })
-      this.#store.noteTitle(job.key, job.text)
-    }
-
-    const requested = job.engine ?? this.#store.getEngine(job.key)
-    // A one-off override (job.engine) or a saved choice is explicit; only the chat's
-    // implicit default may be replaced, so a message is never answered by an engine the
-    // user did not ask for without saying so.
-    const explicitEngine = job.engine !== undefined || this.#store.getExplicitEngine(job.key) !== undefined
-    const choice = await resolveUsableEngine({
-      engine: requested,
-      explicit: explicitEngine,
-      registry: this.#agents.registry,
-      opencodeHealthy: () => this.#opencodeHealth.isHealthy(),
-    })
-    // Drop if /stop bumped generation while resolving engine health.
-    if (job.generation !== (this.#generation.get(job.key) ?? 0)) {
-      this.#log.debug(`dropped message stopped while choosing its engine [${job.key}]`)
-      job.onOutcome?.("cancelled")
-      return
-    }
-    const engine = choice.engine
-    const switched = engine !== requested
-    const isOpencode = engine === "opencode"
-    const activeModel = isOpencode ? (job.model ?? this.#modelCommands.getCurrentModel(job.key)) : undefined
-    // A CLI model belongs to the engine it was chosen for, so a fallback drops it
-    const cliModel = isOpencode ? undefined : (switched ? undefined : job.cliModel) ?? this.#store.getCliModel(job.key, engine)
-    const taskStarted = Date.now()
-    let outcome: UsageOutcome = "failed"
-    let failureDetail: string | undefined
-    let tokenUsage: TokenUsage | undefined
-
-    const controller = new AbortController()
-
-    // Keep sending typing action while generating reply
-    let typingActive = true
-    const typingLoop = async () => {
-      while (typingActive) {
-        await this.#bot.api.sendChatAction(job.chatId, "typing").catch(() => {})
-        await sleep(4000)
-      }
-    }
-    const typingPromise = typingLoop()
-    const tracker = new ProgressTracker(this.#bot, job.chatId)
-    try {
-      // Marked busy inside the try: the finally below is what unmarks it, and nothing
-      // between the two may be able to leave the chat stuck as "running"
-      this.#cancels.set(job.key, controller)
-      this.#runningSince.set(job.key, Date.now())
-      const input = job.attachments?.length
-        ? await this.#buildAttachmentInput(job, activeModel, controller.signal, isOpencode)
-        : { text: job.text, files: [] as PromptFile[] }
-      const attachmentInfo = job.attachments?.length ? ` attachments=${job.attachments.length}` : ""
-      const promptLabel = isOpencode ? `OpenCode: ${activeModel?.label ?? "engine config"}` : this.#agents.registry.label(engine)
-      this.#log.info(`prompt [${job.key}] (${promptLabel}) length=${input.text.length}${attachmentInfo}`)
-      this.#log.debug(`prompt content: ${input.text.slice(0, 80).replace(/\n/g, " ")}`)
-
-      const reply = await callEngine(this.#engineDeps, {
-        key: job.key,
-        engine,
-        text: input.text,
-        files: input.files,
-        model: activeModel,
-        cliModel,
-        signal: controller.signal,
-        onProgress: (status) => tracker.update(maskSecretValues(status)),
-        onDraft: (text) => tracker.draft(maskSecretValues(text)),
-        onUsage: (u) => { tokenUsage = u },
-      })
-
-      typingActive = false
-      void typingPromise
-      await tracker.finish()
-
-      // Told once per chat: repeating it on every reply would bury the answer
-      const note = choice.note && !this.#engineFallbackNoted.has(job.key) ? choice.note : undefined
-      if (note) this.#engineFallbackNoted.add(job.key)
-      // `[[secret: NAME]]` turns into a 安全输入 card after the reply instead of text
-      const asked = this.#secretInput.fromReply(job, note ? `ℹ️ ${note}\n\n${reply}` : reply)
-      await this.#sendReply(job, asked.text)
-      if (!job.scheduled) {
-        const modelLabel = isOpencode ? activeModel?.label : (cliModel ? this.#agentModels.label(engine, cliModel) : undefined)
-        this.transcriptStore.append(job.key, { role: "user", text: job.text, engine, model: modelLabel })
-        this.transcriptStore.append(job.key, { role: "assistant", text: asked.text, engine, model: modelLabel })
-      }
-      await asked.ask()
-      outcome = "ok"
-    } catch (err) {
-      typingActive = false
-      void typingPromise
-      await tracker.finish()
-      const detail = err instanceof Error ? err.message : String(err)
-      if (controller.signal.aborted || /已取消当前任务/.test(detail)) {
-        outcome = "cancelled"
-        failureDetail = redactSecrets(this.#maskToken(detail)).replace(/\s+/g, " ").slice(0, 300)
-        return
-      }
-      failureDetail = redactSecrets(this.#maskToken(detail)).replace(/\s+/g, " ").slice(0, 300)
-      const hint =
-        engine === "opencode" && /ECONNREFUSED|UND_ERR_SOCKET|fetch failed/i.test(detail)
-          ? whichSync("opencode")
-            ? "\n\n请确认 opencode serve 已启动（npm run serve）。"
-            : "\n\n未检测到 opencode CLI：安装用 `npm install -g opencode-ai`，或发送 /agent 切换到已安装的引擎。"
-          : ""
-      this.#rememberRetry(job)
-      await this.#sendTextMessage(
-        job.chatId,
-        `抱歉，处理这条消息时出错了：\n${escapeMarkdown(this.#maskToken(redactSecrets(detail)))}${hint}`,
-        !job.scheduled && job.id ? new InlineKeyboard().text("🔁 重试", `retry:${job.id}`) : undefined,
-      )
-    } finally {
-      const modelLabel = isOpencode
-        ? activeModel?.label
-        : cliModel
-          ? this.#agentModels.label(engine, cliModel)
-          : undefined
-      const ms = Date.now() - taskStarted
-      this.#outcomes.record({ task: job, engine, model: modelLabel, outcome, detail: failureDetail, ms, startedAt: taskStarted, tokens: tokenUsage })
-      if (this.#cancels.get(job.key) === controller) this.#cancels.delete(job.key)
-      this.#runningSince.delete(job.key)
-      this.#pruneChatState()
-      job.onOutcome?.(outcome)
-    }
+    await runTelegramJob(
+      {
+        bot: this.#bot,
+        log: this.#log,
+        store: this.#store,
+        agents: this.#agents,
+        agentModels: this.#agentModels,
+        aliases: this.#aliases,
+        approvals: this.approvalManager,
+        transcripts: this.transcriptStore,
+        opencodeHealth: this.#opencodeHealth,
+        engineDeps: this.#engineDeps,
+        outcomes: this.#outcomes,
+        jobs: this.#jobs,
+        secretInput: this.#secretInput,
+        sessionCommands: this.#sessionCommands,
+        modelCommands: this.#modelCommands,
+        ccCommands: this.#ccCommands,
+        magpieCommands: this.#magpieCommands,
+        channel: this.#channel,
+        timezone: () => this.#timezone,
+        frozenReason: () => this.#frozenReason,
+        generation: (key) => this.#generation.get(key) ?? 0,
+        lastPrompts: this.#lastPrompts,
+        engineFallbackNoted: this.#engineFallbackNoted,
+        activeJobs: this.#activeJobs,
+        cancels: this.#cancels,
+        runningSince: this.#runningSince,
+        dequeue: (j) => this.#dequeue(j),
+        markJobPaused: (j, r, p, pr) => this.#markJobPaused(j, r, p, pr),
+        rememberRetry: (j) => this.#rememberRetry(j),
+        pruneChatState: () => this.#pruneChatState(),
+        maskToken: (text) => this.#maskToken(text),
+        welcomeText: (key, userId) => this.#welcomeText(key, userId),
+        menuKeyboard: () => this.#menuKeyboard(),
+        cliModelLabel: (engine, model) => this.#cliModelLabel(engine, model),
+        buildAttachmentInput: (j, m, sig, oc) => this.#buildAttachmentInput(j, m, sig, oc),
+        sendTextMessage: async (chatId, text, kb) => {
+          await this.#sendTextMessage(chatId, text, kb)
+        },
+        sendReply: (j, reply) => this.#sendReply(j, reply),
+        offLoop: (chatId, label, run) => this.#offLoop(chatId, label, run),
+        handleAgentCommand: (j, target) => this.#handleAgentCommand(j, target),
+        handleAgentsCommand: (j, arg) => this.#handleAgentsCommand(j, arg),
+        handleApiInfo: (chatId) => this.#handleApiInfo(chatId),
+        handleDirCommand: (j, arg) => this.#handleDirCommand(j, arg),
+        handleModelCommand: (j, arg) => this.#handleModelCommand(j, arg),
+      },
+      job,
+    )
   }
 
   #pruneChatState(): void {
@@ -2044,6 +1990,11 @@ export class TelegramBridge {
   }
 
   async #executeScheduled(task: ScheduledTask): Promise<UsageOutcome> {
+    const freeze = activeFreezeController()
+    if (freeze?.isFrozen) {
+      await this.#sendTextMessage(task.chatId, `🧊 全局冻结中，定时任务 #${task.id} 本次跳过（${escapeMarkdown(freeze.status.reason ?? "应急冻结")}）。`)
+      return "cancelled"
+    }
     const key = this.#sessionKey(task.chatId)
     const repeat = task.repeat ? `（${describeRepeat(task.repeat)}）` : ""
     this.#log.info(`scheduled task #${task.id} dispatching [${key}] (${scheduleTargetLabel(task, this.#agents.registry)})`)

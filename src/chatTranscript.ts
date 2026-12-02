@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto"
 import { redactSecrets } from "./ccswitch.js"
-import { readJsonObject, writePrivateAtomic } from "./jsonStore.js"
+import { createCoalescedJsonWriter, readJsonObject, type CoalescedJsonWriter } from "./jsonStore.js"
 import type { Logger } from "./logger.js"
 import { clip } from "./messages.js"
 import { maskSecretValues } from "./secretVault.js"
@@ -42,11 +42,23 @@ function sanitizeMessage(raw: unknown): TranscriptMessage | undefined {
 export class ChatTranscriptStore {
   readonly #path: string
   readonly #log: Logger
+  readonly #writer: CoalescedJsonWriter
   readonly #chats = new Map<string, TranscriptMessage[]>()
 
   constructor(path: string, log: Logger) {
     this.#path = path
     this.#log = log
+    this.#writer = createCoalescedJsonWriter(
+      path,
+      () => {
+        const chats: Record<string, TranscriptMessage[]> = {}
+        for (const [key, list] of this.#chats) {
+          if (list.length > 0) chats[key] = list
+        }
+        return `${JSON.stringify({ version: 1, chats }, null, 2)}\n`
+      },
+      { onError: (err) => this.#log.warn("failed to persist chat transcripts:", (err as Error).message) },
+    )
     this.#load()
   }
 
@@ -105,15 +117,7 @@ export class ChatTranscriptStore {
   }
 
   #save(): void {
-    const chats: Record<string, TranscriptMessage[]> = {}
-    for (const [key, list] of this.#chats) {
-      if (list.length > 0) chats[key] = list
-    }
-    try {
-      writePrivateAtomic(this.#path, `${JSON.stringify({ version: 1, chats }, null, 2)}\n`)
-    } catch (err) {
-      this.#log.warn("failed to persist chat transcripts:", (err as Error).message)
-    }
+    this.#writer.schedule()
   }
 }
 

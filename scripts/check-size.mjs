@@ -7,11 +7,12 @@ import { join } from "node:path"
 const DEFAULT_BUDGET = 900
 const budgets = new Map([
   // Model/proxy button callbacks moved to telegramPanelCallbacks.ts; keep shrinking from here
-  ["telegram.ts", 2150],
-  ["api.ts", 1250],
-  // Grew with the session-archive and backup restore paths; the service is one cohesive
-  // surface, so splitting it would scatter the command table rather than reduce it
-  ["ops.ts", 1240],
+  // Task pause/resume, dry-run and emergency freeze add one cohesive control surface to these
+  // long-lived entry modules; keep their budgets explicit until a larger router split lands.
+  ["telegram.ts", 2120],
+  ["api.ts", 1060],
+  ["apiTasks.ts", 1110],
+  ["ops.ts", 940],
   ["agentCli.ts", 1120],
   // reminders + schedules + accounts + notices all delegate through this module
   ["apiPersonal.ts", 940],

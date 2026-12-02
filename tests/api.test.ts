@@ -29,6 +29,10 @@ import { TaskHistoryStore } from "../src/history.js"
 import type { Logger } from "../src/logger.js"
 import { ModelAdmin } from "../src/modelAdmin.js"
 import { ProxyService } from "../src/proxy.js"
+import { FreezeController } from "../src/freeze.js"
+import { BrowserSessionManager, type BrowserPage, type BrowserRuntimeFactory } from "../src/browserSession.js"
+import { BrowserProfileStore } from "../src/browserProfiles.js"
+import { decryptPayload, encryptPayload } from "../src/apiCrypto.js"
 import { AccountStore } from "../src/accounts.js"
 import { NoticeStore } from "../src/appNotices.js"
 import { SettingsStore } from "../src/settings.js"
@@ -59,6 +63,8 @@ interface Harness {
   schedules: ScheduleService
   registry: AgentCliRegistry
   dataDir: string
+  freeze: FreezeController
+  browser: BrowserSessionManager
   cleanup: () => Promise<void>
   ocCalls: Array<{ text: string; files: Array<{ mime?: string; filename?: string }> }>
   /** Swaps what OpenCode reports for /config/providers. */
@@ -506,6 +512,132 @@ export async function withApi(
     telegram: { allowUsers: new Set(["42"]), allowAll: false },
   } as unknown as BotConfig
 
+  const freeze = new FreezeController(join(dir, "freeze.json"), log)
+  const browserTabs: Array<{ url: string; title: string }> = [{ url: "about:blank", title: "Test page" }]
+  let browserActiveTab = 0
+  const browserPage = {
+    async goto(url: string) {
+      browserTabs[browserActiveTab] = { url, title: "Test page" }
+    },
+    url: () => browserTabs[browserActiveTab]?.url ?? "about:blank",
+    async title() { return browserTabs[browserActiveTab]?.title ?? "Test page" },
+    async screenshot() { return Buffer.from([0xff, 0xd8, 0xff, 0xd9]) },
+    async click() {},
+    async clickElement() {},
+    async fillElement() {},
+    async uploadElement() {},
+    async exportState() {
+      return {
+        cookies: [{ name: "sid", value: "token-123", domain: ".example.com" }],
+        origins: [{ origin: "https://example.com" }],
+      }
+    },
+    downloads() {
+      return [
+        {
+          name: "report.pdf",
+          path: "outbox/browser-1-report.pdf",
+          url: "https://example.com/report.pdf",
+          bytes: 1024,
+          completedAt: 1_700_000_000_000,
+        },
+      ]
+    },
+    async type() {},
+    async press() {},
+    async scroll() {},
+    async goBack() {},
+    async goForward() {},
+    async reload() {},
+    async tabs() {
+      return browserTabs.map((t, i) => ({
+        index: i,
+        ...(t.url !== "about:blank" ? { url: t.url } : {}),
+        title: t.title,
+        active: i === browserActiveTab,
+      }))
+    },
+    activeTabIndex: () => browserActiveTab,
+    async newTab(url?: string) {
+      browserTabs.push({ url: url ?? "about:blank", title: "Popup page" })
+      browserActiveTab = browserTabs.length - 1
+    },
+    async selectTab(index: number) {
+      if (index < 0 || index >= browserTabs.length) throw new Error("out of range")
+      browserActiveTab = index
+    },
+    async closeTab(index?: number) {
+      const target = index ?? browserActiveTab
+      if (browserTabs.length <= 1) return { remaining: 0 }
+      browserTabs.splice(target, 1)
+      browserActiveTab = Math.min(browserActiveTab, browserTabs.length - 1)
+      return { remaining: browserTabs.length }
+    },
+    async snapshot() {
+      const cur = browserTabs[browserActiveTab]
+      return {
+        ...(cur && cur.url !== "about:blank" ? { url: cur.url } : {}),
+        title: cur?.title ?? "Test page",
+        text: "Hello Contract Snapshot",
+        meta: {
+          scrollX: 0,
+          scrollY: 120,
+          scrollWidth: 412,
+          scrollHeight: 1600,
+          viewportWidth: 412,
+          viewportHeight: 915,
+          lang: "zh-CN",
+          description: "Contract test page",
+        },
+        headings: [{ level: 1, text: "Main Heading" }],
+        elements: [
+          {
+            index: 1,
+            tag: "input",
+            role: "searchbox",
+            inputType: "search",
+            label: "搜索",
+            value: "",
+            placeholder: "输入关键词",
+            selector: "#q",
+            x: 120,
+            y: 180,
+            width: 240,
+            height: 40,
+            inViewport: true,
+          },
+          {
+            index: 2,
+            tag: "a",
+            label: "更多信息",
+            selector: "a:nth-of-type(1)",
+            x: 100,
+            y: 260,
+            width: 80,
+            height: 24,
+            inViewport: true,
+            href: "https://example.com/more",
+          },
+        ],
+      }
+    },
+    async close() {
+      browserTabs.splice(0, browserTabs.length, { url: "about:blank", title: "Test page" })
+      browserActiveTab = 0
+    },
+  } satisfies BrowserPage
+  const browser = new BrowserSessionManager({
+    factory: { launch: async () => browserPage } satisfies BrowserRuntimeFactory,
+    log,
+    freeze,
+    profiles: new BrowserProfileStore(dir, log),
+    inboxDir: join(dir, "inbox"),
+    outboxDir: join(dir, "outbox"),
+    viewport: { width: 412, height: 915 },
+    frameIntervalMs: 100,
+    idleMs: 30_000,
+    allowPrivateNetwork: true,
+  })
   let currentTz = "Asia/Shanghai"
   let ownerChatId: number | undefined = 42
   let ownerUserId: number | undefined = 42
@@ -549,6 +681,8 @@ export async function withApi(
       maxJsonBodyBytes: 256 * 1024,
       ownerChatId: () => ownerChatId,
       ownerUserId: () => ownerUserId,
+      freeze,
+      browser,
     },
     TOKEN,
     encKey,
@@ -570,6 +704,8 @@ export async function withApi(
       schedules,
       registry,
       dataDir: dir,
+      freeze,
+      browser,
       cleanup: () => api.stop(),
       ocCalls,
       setLiveProviders: (value) => {
@@ -1260,8 +1396,19 @@ test("api lists server directories for the App picker without touching the sessi
       mkdirSync(join(root, ".hidden"))
       mkdirSync(join(root, "link-target"))
       writeFileSync(join(root, "notes.txt"), "x")
-      symlinkSync(join(root, "link-target"), join(root, "linked"))
-      symlinkSync(join(root, "nowhere"), join(root, "broken"))
+      const linkDir = (target: string, linkPath: string): void => {
+        try {
+          symlinkSync(target, linkPath, "dir")
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EPERM" && process.platform === "win32") {
+            symlinkSync(target, linkPath, "junction")
+          } else {
+            throw err
+          }
+        }
+      }
+      linkDir(join(root, "link-target"), join(root, "linked"))
+      linkDir(join(root, "nowhere"), join(root, "broken"))
 
       const res = await browse(`?path=${encodeURIComponent(root)}`)
       assert.equal(res.status, 200)
@@ -4893,4 +5040,246 @@ test("api rejects a service address that is not http", async () => {
     })
     assert.equal(res.status, 400)
   })
+})
+
+test("api freezes new tasks, reports status, and unfreezes", async () => {
+  await withApi(async () => "ok", async (h) => {
+    const initial = await fetch(`${h.base}/api/v1/freeze`, { headers: authHeaders() })
+    assert.equal(initial.status, 200)
+    assert.equal(((await initial.json()) as { freeze: { active: boolean } }).freeze.active, false)
+
+    const frozen = await fetch(`${h.base}/api/v1/freeze`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ active: true, reason: "API 测试冻结" }),
+    })
+    assert.equal(frozen.status, 200)
+    assert.equal(((await frozen.json()) as { freeze: { active: boolean; reason?: string } }).freeze.active, true)
+
+    const status = await fetch(`${h.base}/api/v1/status`, { headers: authHeaders() })
+    assert.equal(((await status.json()) as { freeze: { active: boolean; reason?: string } }).freeze.reason, "API 测试冻结")
+
+    const blocked = await fetch(`${h.base}/api/v1/task`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ text: "冻结期间不应执行" }),
+    })
+    assert.equal(blocked.status, 409)
+    assert.match(((await blocked.json()) as { error: string }).error, /全局冻结/)
+
+    const unfrozen = await fetch(`${h.base}/api/v1/freeze`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ active: false }),
+    })
+    assert.equal(unfrozen.status, 200)
+    assert.equal(((await unfrozen.json()) as { freeze: { active: boolean } }).freeze.active, false)
+  })
+})
+test("api exposes browser control endpoints", async () => {
+  await withApi(async () => "ok", async (h) => {
+    const started = await fetch(`${h.base}/api/v1/browser`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ url: "https://example.com/", control: "agent" }),
+    })
+    assert.equal(started.status, 202)
+    const opened = (await started.json()) as { browser: { id: string; status: string; url?: string; control: string } }
+    assert.equal(opened.browser.status, "ready")
+    assert.equal(opened.browser.url, "https://example.com/")
+    assert.equal(opened.browser.control, "agent")
+
+    const current = await fetch(`${h.base}/api/v1/browser`, { headers: authHeaders() })
+    assert.equal(((await current.json()) as { browser: { id: string } }).browser.id, opened.browser.id)
+
+    const navigated = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/navigate`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ url: "https://example.com/next", control: "agent" }),
+    })
+    assert.equal(((await navigated.json()) as { browser: { url?: string } }).browser.url, "https://example.com/next")
+
+    const clicked = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/input`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ type: "click", x: 10, y: 20, control: "agent" }),
+    })
+    assert.equal(clicked.status, 200)
+
+    const blocked = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/input`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ type: "key", key: "Enter", control: "user" }),
+    })
+    assert.equal(blocked.status, 409)
+    assert.match(((await blocked.json()) as { error: string }).error, /Agent.*接管/)
+
+    const rate = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/frame-rate`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ fps: 10 }),
+    })
+    assert.equal(((await rate.json()) as { browser: { fps: number } }).browser.fps, 10)
+
+    const invalidRate = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/frame-rate`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ fps: 11 }),
+    })
+    assert.equal(invalidRate.status, 400)
+
+    const takeover = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/control`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ control: "user" }),
+    })
+    assert.equal(takeover.status, 200)
+    assert.equal(((await takeover.json()) as { browser: { control: string } }).browser.control, "user")
+
+    const userClick = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/input`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ type: "click", x: 10, y: 20, control: "user" }),
+    })
+    assert.equal(userClick.status, 200)
+
+    const invalidControl = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/control`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ control: "root" }),
+    })
+    assert.equal(invalidControl.status, 400)
+
+    const shot = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/screenshot`, { headers: authHeaders() })
+    assert.match(shot.headers.get("content-type") ?? "", /image\/jpeg/)
+    assert.ok((await shot.arrayBuffer()).byteLength > 0)
+
+    // Snapshot endpoint & scoped browserAgentToken isolation
+    const scopedHeaders = { Authorization: `Bearer ${h.api.browserAgentToken}` }
+    const snap = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/snapshot`, { headers: scopedHeaders })
+    assert.equal(snap.status, 200)
+    const snapBody = (await snap.json()) as { snapshot: { url?: string; elements: unknown[] } }
+    assert.equal(snapBody.snapshot.url, "https://example.com/next")
+    assert.ok(Array.isArray(snapBody.snapshot.elements))
+
+    // Scoped browser token MUST NOT authorize non-browser endpoints
+    const forbiddenConfig = await fetch(`${h.base}/api/v1/config`, { headers: scopedHeaders })
+    assert.equal(forbiddenConfig.status, 401)
+    const forbiddenAccounts = await fetch(`${h.base}/api/v1/accounts`, { headers: scopedHeaders })
+    assert.equal(forbiddenAccounts.status, 401)
+
+    // Unmatched browser subroutes return 404 immediately instead of hanging
+    const unknownMethod = await fetch(`${h.base}/api/v1/browser`, { method: "DELETE", headers: authHeaders() })
+    assert.equal(unknownMethod.status, 404)
+    const unknownAction = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/nonexistent`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: "{}",
+    })
+    assert.equal(unknownAction.status, 404)
+
+    const closed = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/close`, {
+      method: "POST",
+      headers: authHeaders(),
+    })
+    assert.equal(closed.status, 200)
+    assert.equal(h.browser.current("api:app"), undefined)
+  })
+})
+test("api streams browser frames over SSE", async () => {
+  await withApi(async () => "ok", async (h) => {
+    const started = await fetch(`${h.base}/api/v1/browser`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ url: "https://example.com/", control: "agent" }),
+    })
+    const opened = (await started.json()) as { browser: { id: string; control: string } }
+    assert.equal(opened.browser.control, "agent")
+    const controller = new AbortController()
+    const stream = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/events`, {
+      headers: authHeaders(),
+      signal: controller.signal,
+    })
+    assert.match(stream.headers.get("content-type") ?? "", /text\/event-stream/)
+    const reader = stream.body!.getReader()
+    let text = ""
+    for (let i = 0; i < 10 && !text.includes('"frame"'); i += 1) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      text += new TextDecoder().decode(chunk.value)
+    }
+    assert.match(text, /"browser"/)
+    assert.match(text, /"frame"/)
+    const takeover = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/control`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ control: "user" }),
+    })
+    assert.equal(takeover.status, 200)
+    for (let i = 0; i < 10 && !text.includes('"control":"user"'); i += 1) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      text += new TextDecoder().decode(chunk.value)
+    }
+    assert.match(text, /"control":"user"/, "control changes must reach the live viewer")
+    const closed = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/close`, { method: "POST", headers: authHeaders() })
+    assert.equal(closed.status, 200)
+    for (let i = 0; i < 10 && !text.includes('"closed":true'); i += 1) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      text += new TextDecoder().decode(chunk.value)
+    }
+    assert.match(text, /"closed":true/, "closing a browser must terminate its live viewer")
+    await reader.cancel()
+    controller.abort()
+  })
+})
+
+test("api encrypts browser SSE frames when client sends x-enc: v1", async () => {
+  const encKey = Buffer.alloc(32, 0x42)
+  await withApi(
+    async () => "ok",
+    async (h) => {
+      const started = await fetch(`${h.base}/api/v1/browser`, {
+        method: "POST",
+        headers: { ...authHeaders(), "x-enc": "v1" },
+        body: encryptPayload(encKey, JSON.stringify({ url: "https://example.com/", control: "user" })),
+      })
+      assert.equal(started.status, 202)
+      assert.equal(started.headers.get("x-enc"), "v1")
+      const opened = JSON.parse(decryptPayload(encKey, await started.text())) as { browser: { id: string } }
+
+      const controller = new AbortController()
+      const stream = await fetch(`${h.base}/api/v1/browser/${opened.browser.id}/events`, {
+        headers: { ...authHeaders(), "x-enc": "v1" },
+        signal: controller.signal,
+      })
+      assert.equal(stream.headers.get("x-enc"), "v1")
+      const reader = stream.body!.getReader()
+      let raw = ""
+      let gotState = false
+      let gotFrame = false
+      for (let i = 0; i < 12 && (!gotState || !gotFrame); i += 1) {
+        const chunk = await reader.read()
+        if (chunk.done) break
+        raw += new TextDecoder().decode(chunk.value)
+        const events = raw.split("\n\n")
+        raw = events.pop() ?? ""
+        for (const block of events) {
+          const line = block.split("\n").find((entry) => entry.startsWith("data: "))
+          if (!line) continue
+          const payload = line.slice(6).trim()
+          assert.doesNotMatch(payload, /^\{/, "SSE frame payload must be ciphertext, not plaintext JSON")
+          const plain = JSON.parse(decryptPayload(encKey, payload)) as { browser?: unknown; frame?: unknown }
+          if (plain.browser) gotState = true
+          if (plain.frame) gotFrame = true
+        }
+      }
+      assert.ok(gotState, "encrypted SSE must deliver state snapshot")
+      assert.ok(gotFrame, "encrypted SSE must deliver JPEG frame")
+      await reader.cancel()
+      controller.abort()
+    },
+    encKey,
+  )
 })

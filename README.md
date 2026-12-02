@@ -182,6 +182,10 @@ AGENT_BOT_DIR=/opt/agent-bot AGENT_BOT_OPENCODE=0 ./install.sh
 - **定时 AI 任务**：`/schedule add 每天 09:00 检查服务器` 到点自动调用 AI 执行提示词并回传结果；支持一次性与重复任务、指定引擎/模型、暂停/恢复/删除、立即运行一次，保存在 `data/schedules.json`。
 - **使用统计与费用预算**：`/usage` 查看任务量、成功率、平均耗时、Token 用量、美元估算费用、近 7 天趋势与引擎分布，持久化到 `data/usage.json`；`/budget` 设置每日/每月费用上限（80% 预警、100% 超限推送）；开启 `USAGE_DAILY_REPORT` 后每天到点推送全局每日报告。
 - **任务历史与导出**：`/history` 查看最近任务（提示词摘要、引擎/模型、耗时、结果、是否定时），每聊天保留 50 条，`/export [json]` 导出 Markdown/JSON 存档，持久化到 `data/history.json`。
+- **任务暂停、检查点与继续**：`/pause` 保存当前任务的部分输出、进度和工作区摘要；`/resume` 以原任务 ID 续跑。检查点不会伪造被中断的单个工具调用，恢复前会要求 Agent 先检查真实工作区，避免重复副作用。Android 任务气泡提供「暂停 / 继续 / 停止」。
+- **只读演练与变更预演**：`/dryrun <任务>` 或 Android 输入区的「只读演练」开关，固定使用仓库自带的 `planner` 只读 Agent，禁用 bash/edit/webfetch，只输出计划、拟改文件、风险和验证方案；工作目录必须是已有提交的 Git 仓库（服务端要在执行前后核验是否写入），CLI 引擎无法强制只读时会明确拒绝。
+- **全局应急冻结**：`/freeze [原因]`、Android 顶部菜单或 `POST /freeze` 会立即停止受理新任务，暂停运行中的 App/Telegram 任务和 Webhook 触发；Telegram/飞书的 `/freeze`、`/unfreeze` 仅 Bot owner 可用；解除后不会自动重跑，必须逐项继续或取消。
+- **服务端浏览器实时操作**：Android App 的「浏览器」页面连接服务器端 Chromium（自动继承 `/proxy` 网络代理，外链弹窗/新标签页自动跟随），支持打开地址（自动补全 `https://`）、命名加密登录态档案（Cookie / LocalStorage 以 AES-256-GCM 持久化在 `data/browser-profiles/*.enc`，导航/关闭自动同步）、网页下载自动落盘 `data/outbox/` 与受沙箱保护的 `inbox/`/`outbox/` 文件上传、点击、输入、退格/Tab/Esc/回车、自然方向实时拖拽滚动、前进后退和刷新，并通过 Chromium CDP Screencast 按需推送 SSE JPEG 实时帧（2/5/10 FPS，页面静止零轮询开销，配对加密时自动逐帧 AES-256-GCM 加密）。OpenCode 与全部 10 个本地 Agent CLI 均已内置 `scripts/browser-agent.mjs` 协同指令（支持 `open --profile`、`snapshot`/`elements`/`text`、`upload`、`downloads`、`profile save/delete`，通过专用受限凭据 `browser-agent.auth` 鉴权而无需暴露根 `API_TOKEN`）；双方输入通过控制租约串行化，App 点「接管」取得操作权，Agent 可运行 `takeover` 取回。默认拒绝非 HTTP(S) 危险协议及本机/私网/云元数据地址，空闲会话自动回收。
 - **任务取消、单实例与会话归档**：`/stop` 立即终止当前任务并清空排队；`data/bot.lock` 防重复启动并校验进程启动时间防 PID 复用；`/new` 将原会话归档到 `/sessions`（最多 20 个，支持搜索/置顶/改名/切回）。
 - **启动通知**：每次成功上线（含 `/restart`、服务器重启后）自动向白名单第一位用户发送一条「✅ Bot 已上线」通知，附版本号与 OpenCode 服务可达性，`STARTUP_NOTICE=0` 关闭。
 - **Docker 部署**：提供多阶段构建 Dockerfile（含依赖层缓存优化与 `HEALTHCHECK` 存活探针）与 `docker-compose.yml`，一条 `docker compose up -d` 即可拉起服务，`data/` 与 `.env` 挂载持久化。
@@ -523,6 +527,10 @@ npm run release:android -- --apk /path/to/agent-bot-v1.1.1.apk \
 | `/commit <说明>` | 暂存并提交当前工作目录的 Git 改动（需按钮确认，提交失败时自动取消暂存） |
 | `/secrets` | 查看或清除通过安全输入卡片保存的临时任务密钥（`/secrets clear`）；命令中将密钥写成 `?` 会弹出安全输入卡片 |
 | `/stop` | 停止当前任务（同时丢弃排队中的提示） |
+| `/pause` · `/resume` | 暂停当前任务并保存检查点；从检查点继续暂停任务 |
+| `/dryrun <任务>` | 只读演练与变更预演（仅 OpenCode，固定使用只读 planner Agent；必须是已有提交的 Git 工作区） |
+| `/freeze [原因]` · `/unfreeze` | 全局应急冻结（仅 Bot owner）；解除后暂停任务不会自动重跑 |
+| `/browser [地址]` | Android App 打开服务端浏览器实时操作页；地址可选 |
 | `/retry` | 重新发送上一条任务（失败提示上也有「重试」按钮，只重发它自己那一条） |
 | `/queue` | 查看排队消息，可逐条取消或一键清空；当前任务不受影响 |
 | `/status` | 查看引擎、模型、运行时长、今日任务、代理、队列与提醒数 |
@@ -582,12 +590,14 @@ npm run release:android -- --apk /path/to/agent-bot-v1.1.1.apk \
 
 **消息级加密**
 
-`API_ENCRYPTION=1` 时，请求/响应体使用 AES-256-GCM 加密。配对密钥保存在 `data/api-enc-key.json`，通过 `/api` 二维码下发；客户端带 `x-enc: v1` 即启用，未带仍走明文（账号密码读写等敏感接口未满足加密通道条件时直接返回 403）。SSE、媒体流与导出/备份附件不加密。轮换密钥后，旧密钥的写请求会收到明文 400，需在 App「设置」重新扫码；Android 客户端对敏感接口与 AEAD 解密失败绝不静默降级为明文重试。
+`API_ENCRYPTION=1` 时，请求/响应体使用 AES-256-GCM 加密。配对密钥保存在 `data/api-enc-key.json`，通过 `/api` 二维码下发；客户端带 `x-enc: v1` 即启用，未带仍走明文（账号密码读写等敏感接口未满足加密通道条件时直接返回 403）。浏览器实时流 `GET /browser/:id/events` 支持客户端携带 `x-enc: v1` 启用逐帧 AES-256-GCM 加密；任务进度 SSE、媒体流与导出/备份附件保持原始字节流，建议通过 HTTPS/TLS 或受保护的反向代理访问。轮换密钥后，旧密钥的写请求会收到明文 400，需在 App「设置」重新扫码；Android 客户端对敏感接口与 AEAD 解密失败绝不静默降级为明文重试。
 
 | 端点 | 说明 |
 | --- | --- |
 | `GET /health` | 存活检查：版本、PID、运行时长、当前引擎、时区、是否启用加密与当前 release 信息 |
 | `GET /info` | 会话与配对信息：引擎/模型、会话 ID、工作目录、当前 owner 聊天 `chatId`、用户 `userId`、API 监听地址，以及 `automation.{available,reason}` 说明提醒/定时任务有没有投递去处（绑定聊天，或仅 App 时回落到信箱）；令牌不会回传 |
+| `GET /freeze` · `POST /freeze {active, reason?}` | 查看或切换全局应急冻结；冻结后拒绝新任务、Webhook 和新调度，并暂停当前 App/Telegram 任务；解除不会自动重跑暂停任务 |
+| `POST /browser` · `GET /browser` · `GET/DELETE /browser/profiles*` · `GET /browser/:id/snapshot\|tabs\|screenshot\|events` · `POST /browser/:id/*` | 服务端 Chromium 多标签浏览器会话（优先使用 CDP `Page.startScreencast` 按需推帧，自动继承并在刷新/导航时热同步 `/proxy` 网络代理）：创建会话（可选 `profile` 加载加密登录态档案）、档案列表/手动保存/删除（`GET /browser/profiles`、`POST /browser/:id/profile`、`DELETE /browser/profiles/:name`）、结构化 DOM 快照（`snapshot?selector=&maxChars=`）、多标签与弹窗管理（`tabs`：`new`/`select`/`close`）、导航（无协议前缀自动补 `https://`）、按元素引用点击/填表/沙箱文件上传（`click_ref`/`fill_ref`/`upload_ref`，上传源严格限制在 `inbox/` 与 `outbox/`）及网页下载自动落盘 `outbox/`（体现在 `downloads[]`）、坐标点击/输入/按键/滚动、前进后退刷新、关闭、截图与可选 `x-enc: v1` 加密的 SSE 实时帧；除根 Bearer Token 外，`/browser*` 还接受 `data/browser-agent.auth` 中的浏览器专用受限令牌供本地 Agent 调用 |
 | `GET /help` | 与聊天端共享的帮助文案：`sections` 含基础菜单、完整说明与 cc-switch 指令（已去除 Markdown 标记）；`commands` 是全部命令词与说明，`aliases` 是等价写法（`tz→timezone`、`reset→new`、`svc→service`、`maintenance→ops`） |
 | `GET /session` | 当前引擎/模型/工作目录；OpenCode 额外给出 `modelRef`，CLI 只给模型名。配套 `POST /agent` 切换引擎，`POST /model` 切换模型（复位词与聊天端一致），`POST /new` 重置会话（并归档旧会话、清除审批会话授权）。切换或恢复模型会清空上一个模型的上下文；`POST /model`、`POST /new`、`POST /dir`、`POST /peers/follow`、`POST /sync/handoff` 在任务排队/执行时返回 409；`POST /agent` 不影响当前上下文 |
 | `GET /sessions` · `PUT /sessions/:id` · `POST /sessions/:id/resume` · `DELETE /sessions/:id` | 历史会话归档：`GET` 列出归档与当前会话；`PUT` 重命名或置顶（`{title?, pinned?}`）；`POST .../resume` 切回并自动归档当前会话（忙碌时 409）；`DELETE` 删除归档（OpenCode 会同步清理服务端会话） |
@@ -595,10 +605,10 @@ npm run release:android -- --apk /path/to/agent-bot-v1.1.1.apk \
 | `GET /sync/messages?scope=&limit=` · `POST /sync/handoff {scope}` | 跨端对话同步与一键接管：`GET` 拉取指定端最近对话记录（默认 60 条、上限 80 条）；`POST` 把 Telegram/飞书对端的引擎、模型、工作目录、底层会话 ID 与近期对话记录同步接管到 App 端继续对话（任务忙碌时返回 409） |
 | `GET /diff` · `POST /undo` · `POST /commit {message}` | 工作区代码改动面板：`GET /diff` 返回当前工作目录的变更汇总、文件级 Patch 与可撤销历史栈；`POST /undo` 撤销最近一步任务改动（人工二次改动时拒绝覆盖）；`POST /commit` 暂存并提交改动（失败时自动取消暂存）。`undo` 与 `commit` 在任务忙碌时返回 409 |
 | `GET /approvals` · `PUT /approvals/mode {mode}` · `POST /approvals/:id/decide {decision}` | 高危操作审批中心：`GET` 返回当前模式（`auto`/`strict`/`off`）与待审批列表；`PUT` 切换防护模式并持久化至 `data/approvals.json`；`POST .../decide` 下发 `once` / `always` / `reject` 决定 |
-| `GET/POST /hooks` · `POST /hooks/:id/toggle\|test\|trigger` · `DELETE /hooks/:id` | 入站 Webhook 事件触发器：Bearer 接口管理钩子、切换启停与模拟触发；`POST /hooks/:id/trigger` 免 Bearer Token，使用 `X-Webhook-Secret` 或 `X-Hub-Signature-256` 验签、限制请求体 256KB、单钩子串行队列上限 8（超限 429），受理后返回 202 并在后台由 AI 处理 |
-| `POST /task` | 提交任务 `{text, engine?, model?, attachments?}`；JSON 请求中的附件为 `{name, mime, data(base64)}` 数组，也可用 `multipart/form-data` 的 `text`、`engine?`、`model?` 与 `file0…file3` 字段流式上传，最多 4 个，默认不限制单文件字节数，文本内联、图片/音频/视频/PDF 按模型能力直连；`text` 可为空但需带附件（服务端按类型补默认指令）；`engine`/`model` 只作用于本条任务，不改动会话默认，`model` 在提交时按该引擎解析（OpenCode 走模型注册表、CLI 走引擎模型表），无法识别直接返回 400 而不入队；队列与 Telegram 同深度（最多 4 条待处理，超出返回 409「待处理消息过多…」）；返回 202 与 taskId |
-| `GET /task/:id` · `GET /tasks?limit=` | 轮询任务状态（queued/running/done/failed/cancelled）与结果；完成时 `reply` 已剔除媒体指令，`media[]` 给出回复附件元数据（kind/label/name/size/remote）；`GET /tasks` 按时间倒序返回内存里保留的任务记录（默认 50 条、上限 200，含已结束的任务，`limit` 非法时回落到默认而不是空列表），App 的「最近任务」就靠它拿到可重试的旧任务 ID；`POST /stop` 停止全部 |
-| `POST /task/:id/stop` · `GET /queue` · `POST /queue/clear` | 停止单个任务（排队中直接丢弃、执行中中止）；查看当前排队/执行中的任务；一键清空排队（仅取消 queued，不影响执行中的任务） |
+| `GET/POST /hooks` · `POST /hooks/:id/toggle\|test\|trigger` · `DELETE /hooks/:id` | 入站 Webhook 事件触发器：Bearer 接口管理钩子、切换启停与模拟触发；`POST /hooks/:id/trigger` 免 Bearer Token，使用 `X-Webhook-Secret` 或 `X-Hub-Signature-256` 验签、限制请求体 256KB、单钩子串行队列上限 8（超限 429），按 `X-GitHub-Delivery` / `X-Gitlab-Event-UUID` / `X-Webhook-Id` 或请求体 SHA-256 去重（同一事件重复投递返回 200 `duplicate:true`），受理后返回 202 并在后台由 AI 处理 |
+| `POST /task` | 提交任务 `{text, engine?, model?, mode?, attachments?}`；`mode:"dry-run"` 为固定使用 `planner` 的 OpenCode 只读演练，且工作目录必须是已有提交的 Git 仓库；JSON 请求中的附件为 `{name, mime, data(base64)}` 数组，也可用 `multipart/form-data` 的 `text`、`engine?`、`model?` 与 `file0…file3` 字段流式上传，最多 4 个，默认不限制单文件字节数，文本内联、图片/音频/视频/PDF 按模型能力直连；`text` 可为空但需带附件（服务端按类型补默认指令）；`engine`/`model` 只作用于本条任务，不改动会话默认，`model` 在提交时按该引擎解析（OpenCode 走模型注册表、CLI 走引擎模型表），无法识别直接返回 400 而不入队；队列与 Telegram 同深度（最多 4 条待处理，超出返回 409「待处理消息过多…」）；返回 202 与 taskId |
+| `GET /task/:id` · `GET /tasks?limit=` | 轮询任务状态（queued/running/paused/done/failed/cancelled）与结果；完成时 `reply` 已剔除媒体指令，`media[]` 给出回复附件元数据（kind/label/name/size/remote）；`GET /tasks` 按时间倒序返回内存里保留的任务记录（默认 50 条、上限 200，含已结束的任务，`limit` 非法时回落到默认而不是空列表），App 的「最近任务」就靠它拿到可重试的旧任务 ID；`POST /stop` 停止全部 |
+| `POST /task/:id/stop` · `POST /task/:id/pause` · `POST /task/:id/resume` · `GET /queue` · `POST /queue/clear` | 停止单个任务；暂停并保存检查点；从检查点以同一任务 ID 继续；查看当前排队/执行中的任务；一键清空排队（仅取消 queued，不影响执行中的任务） |
 | `GET /task/:id/events` | SSE 事件流：实时推送任务进度行、CLI 实时流式草稿（`partial`）与终态快照（250ms 节流、15s 心跳、终态自动关闭）；App 优先走流式，断流自动回退 1.5s 轮询 |
 | `POST /task/:id/retry` | 重放已结束的任务：服务端用自己的记录复原原始文本、引擎、临时模型与附件，返回 202 与新任务（`retriedFrom` 为旧 ID）。排队/执行中返回 409（请先停止，队列满 409 不会误删原任务收件附件），已被清理或不属于本会话返回 404。App 的「重试」按钮与 Telegram `/retry` 走同一条路径，不再从本地聊天记录拼文本 |
 | `POST /task/:id/secret` · `GET/DELETE /tasks/secrets` | 任务安全输入密钥：`POST` 为 AI 发起的 `[[secret: NAME \| 用途]]` 请求提交敏感值（AES-256-GCM 加密入库，仅在任务期间挂载为 `0600` 文件与 CLI 环境变量，绝不进入模型上下文）；`GET`/`DELETE /tasks/secrets` 查看或清空当前会话已存密钥 |
@@ -915,6 +925,7 @@ FEISHU_CALLBACK_VERIFICATION_TOKEN=开放平台生成的VerificationToken
 - `TASK_TIMEOUT_MS` / `TASK_MAX_TIMEOUT_MS`：无活动超时默认 10 分钟，所有引擎共用；任务总耗时兜底默认 24 小时，设为 `0` 可关闭。OpenCode 会轮询 `/session/status`，会话仍在 `busy`/`retry` 时视为活跃，即使暂时没有新的输出事件也不会误判超时。
 - `MAX_MEDIA_MB` / `MAX_INPUT_MB`：前者限制出站媒体下载/发送，默认 20MB；后者是**项目级**入站下载上限，默认 `0` 表示关闭（可设 `0–100000`）。项目不再按 10MB/15MB 或附件总字节数拒绝单视频、图片和普通文件，单条消息只限制最多 4 个附件。实际平台边界仍然存在：Telegram Bot API 的 `getFile` 约 20MB；飞书图片超过约 10MB 会自动改按文件发送，文件超过约 30MB 无法发送；OpenCode 对单个直连附件有约 20MB 限制，超过时文件完整落盘并以绝对路径交给模型。
 - `MEDIA_ALLOW_PRIVATE_URLS`：默认 `0`，拒绝远程媒体链接与 `/models/test` 探测请求访问本机/内网地址；仅在本地调试时设为 `1`。
+- `BROWSER_CHROME_PATH` / `BROWSER_HEADLESS` / `BROWSER_VIEWPORT_WIDTH` / `BROWSER_VIEWPORT_HEIGHT` / `BROWSER_FRAME_INTERVAL_MS` / `BROWSER_IDLE_MS` / `BROWSER_MAX_SESSIONS` / `BROWSER_ALLOW_PRIVATE_NETWORK`：服务端实时浏览器配置（Chromium 路径、无头开关、默认 `412×915` 手机视口、截帧间隔、10 分钟空闲回收、会话上限与私网开关，均可经 `/env` 查看或调整）。
 - `REMINDER_TIMEZONE`：提醒时间解析所用 IANA 时区，默认 `Asia/Shanghai`；无效时拒绝启动。
 - `STT_BASE_URL` / `STT_API_KEY` / `STT_MODEL` / `STT_LANGUAGE`：可选的语音转写服务（OpenAI 兼容 `/audio/transcriptions`，如 OpenAI、Groq 或本地 whisper）。`STT_BASE_URL` 留空关闭；配置后，当前模型不支持音频输入时，发来的语音自动转写为文字交给模型（`STT_API_KEY` 属密钥，只能写 `.env`，不能经 `/env` 查看或修改）。
 - `USAGE_DAILY_REPORT` / `USAGE_DAILY_REPORT_TIME`：每日用量报告开关（默认 `0`）与推送时间（默认 `21:00`，24 小时制，按 `REMINDER_TIMEZONE` 解析）；到点向白名单第一位用户推送一次，重启当天会补发、不会重复发。也可用 `/env` 修改。
@@ -922,7 +933,9 @@ FEISHU_CALLBACK_VERIFICATION_TOKEN=开放平台生成的VerificationToken
 - 排队消息落盘：Telegram / 飞书与 App 排队中的消息写入 `data/queued-jobs.json`、`data/app-queued-tasks.json`（权限 600）。重启（含更新、崩溃）后，30 分钟内排队的消息按原顺序继续执行；重启时正在执行的任务**不会自动重跑**（可能已改过文件或产生费用），会提示用 `/retry` 或 App 的「重试」重新执行；排队超过 30 分钟的消息只提示、不执行。
 - 安全输入卡片：命令需要密钥时把密钥写成 `?`（或直接省略），如 `/magpie provider add openai`、`/cc provider add 名称 key=?`、`/account add 名称 | 账号 | ? | 分类`、`/env set XXX_API_KEY`，Bot 会弹出卡片，你下一条消息作为密钥收下并**立即删除**；直接写在命令里的密钥也会在执行后删除原消息（飞书无法删除用户消息，会提示手动撤回）。AI 执行中需要密钥时会在回复里写 `[[secret: NAME | 用途]]`，Telegram/飞书弹卡片、App 在回复下方显示带遮挡的输入框；值加密保存在 `data/task-secrets.json`（用 `accounts.key` 加密，24 小时后清除），**不会发给模型**，只在该会话任务执行期间以 `data/secrets/<会话>/NAME` 文件（600）和同名环境变量（CLI 引擎）提供，所有回复、进度和错误里出现的值都会替换成 `***`。`/secrets` 查看、`/secrets clear` 清除。目前只有 OpenCode 的 assistant 智能体（`.opencode/agent/assistant.md`）内置了这条指令说明，其他 CLI 引擎需要在各自的 AGENTS.md / CLAUDE.md 中加上同样说明。
 - `STARTUP_NOTICE`：默认 `1`，每次 Bot 上线后向白名单第一位用户推送一条「Bot 已上线」通知；设为 `0` 关闭。也可用 `/env set STARTUP_NOTICE 0` 修改。
-- `OPENCODE_AGENT`：默认 `assistant`，对应 `.opencode/agent/assistant.md`。
+- `OPENCODE_AGENT`：默认 `assistant`，对应 `.opencode/agent/assistant.md`。`/dryrun` 固定使用 `.opencode/agent/planner.md`，不提供可覆盖的 Agent 配置项，并要求工作目录是已有提交的 Git 仓库。
+- `BROWSER_CHROME_PATH` / `CHROME_PATH`：服务端 Chromium/Chrome 绝对路径；`playwright-core` 不自带浏览器。`BROWSER_ALLOW_PRIVATE_NETWORK=1` 仅用于受控内网自测，默认应保持 `0`。`BROWSER_VIEWPORT_WIDTH`、`BROWSER_VIEWPORT_HEIGHT`、`BROWSER_FRAME_INTERVAL_MS`、`BROWSER_IDLE_MS` 和 `BROWSER_MAX_SESSIONS` 控制画面与资源上限。
+- **升级兼容**：已有服务器继续使用原来的 `CHROME_PATH`、`PLAYWRIGHT_BROWSERS_PATH`（目录或可执行文件）或 `/data/home/.cache/ms-playwright`，无需新增浏览器配置；`BROWSER_CHROME_PATH` 只是优先级最高的新别名。在线更新创建新的 release 目录，不会覆盖现有 `.env`、`data/` 或浏览器缓存；新增的 `BROWSER_*` 变量均有默认值。浏览器 `control` 字段与接管端点为向后兼容的增量：旧 App/helper 未携带该字段时仍按原行为允许操作，无需同步升级。
 - `AGENT_CLI_CONFIG`：自定义 Agent CLI 档案路径，默认 `data/agents.json`；文件不存在时只使用内置档案。
 - `CC_SWITCH_APP` / `CC_SWITCH_BIN`：cc-switch 集成的应用类型（默认 `opencode`，会自动映射为 CLI 的 `open-code`；也接受 `openclaw` → `open-claw`）与二进制路径；留空时依次查找 `./bin/cc-switch` 和 `PATH`。
 - `MAGPIE_BIN` / `MAGPIE_URL`：magpie 模型的 CLI 路径（留空时查找 `./bin/magpie` 和 `PATH`）与本地网关地址（默认 `http://127.0.0.1:3425`）。
@@ -1413,7 +1426,7 @@ MAGPIE_URL=http://127.0.0.1:3425   # 面板做健康检查用
 ```
 
 - 用于将 GitHub Actions、CI/CD、监控告警等外部系统的 HTTP 推送接入 Bot，由指定引擎和模型在后台自动分析并汇报结果（配置保存在 `data/webhooks.json`，权限 `0600`，最多 30 条）。
-- **独立签名鉴权**：外部系统调用 `POST <API_PUBLIC_URL>/api/v1/hooks/<id>/trigger`，无需提供 Bot 的 Bearer Token，而是通过每条钩子独立密钥校验请求头 `X-Webhook-Secret: <secret>` 或标准 HMAC `X-Hub-Signature-256: sha256=<hex>`（与 API 共享失败限流器）。
+- **独立签名鉴权**：外部系统调用 `POST <API_PUBLIC_URL>/api/v1/hooks/<id>/trigger`，无需提供 Bot 的 Bearer Token，而是通过每条钩子独立密钥校验请求头 `X-Webhook-Secret: <secret>` 或标准 HMAC `X-Hub-Signature-256: sha256=<hex>`（与 API 共享失败限流器）。 同一 Hook 会按 `X-GitHub-Delivery` / `X-Gitlab-Event-UUID` / `X-Webhook-Id`（缺失时按请求体 SHA-256）保留 24 小时去重记录，重复投递返回 200 `duplicate:true`，不会再次调用 Agent。
 - **模板变量与静默过滤**：提示词支持 `{{name}}`、`{{event}}`、`{{payload}}`、`{{silentToken}}`（载荷自动脱敏，最大 256KB）；默认静默词为 `[[silent]]`，当 AI 判断事件正常并回复静默词时，只记录状态而不打扰用户。
 - **并发与背压保护**：同一钩子使用独立会话键 `hook:<id>` 并按 FIFO 串行执行，单钩子待处理队列上限为 8 条（超出返回 HTTP `429`）。异常分析结果会同时推送到 owner 聊天与 App 信箱。
 
@@ -1487,6 +1500,7 @@ MAGPIE_URL=http://127.0.0.1:3425   # 面板做健康检查用
 | `scripts/send_mail.js` / `check_inbox.js` | Outlook 收发信（Playwright） |
 | `scripts/x_action.js` | X 发推 / 账号信息 |
 | `scripts/search_image.js` | DuckDuckGo 搜图并保存到 `data/outbox/` |
+| `scripts/browser-agent.mjs` | Agent 通过本地 API 操作服务端浏览器，与 App 实时观看共享同一会话 |
 | `scripts/proxy-exec.sh` | 按 `/proxy` 当前启用项注入代理环境后执行命令 |
 | `scripts/install-cc-switch.sh` | 下载 cc-switch CLI 到 `./bin`（`npm run cc-switch:install`） |
 | `scripts/restart.sh` | 兼容入口，委托 `npm run bot -- restart` |

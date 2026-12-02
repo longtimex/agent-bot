@@ -30,9 +30,13 @@ export interface CreateWebhookInput {
 interface WebhooksFile {
   version: number
   hooks: WebhookConfig[]
+  /** Per-hook delivery IDs and their last-seen times, used for replay suppression. */
+  events?: Record<string, Record<string, number>>
 }
 
 const MAX_HOOKS = 30
+const MAX_EVENTS_PER_HOOK = 128
+const EVENT_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_PAYLOAD_PREVIEW = 8_000
 export const DEFAULT_SILENT_TOKEN = "[[silent]]"
 
@@ -104,6 +108,7 @@ export class WebhookStore {
   readonly #path: string
   readonly #log: Logger
   #hooks: WebhookConfig[] = []
+  #events = new Map<string, Map<string, number>>()
 
   constructor(path: string, log: Logger) {
     this.#path = path
@@ -158,8 +163,26 @@ export class WebhookStore {
     const idx = this.#hooks.findIndex((hook) => hook.id === id)
     if (idx < 0) return undefined
     const [removed] = this.#hooks.splice(idx, 1)
+    this.#events.delete(id)
     this.#save()
     return removed ? { ...removed } : undefined
+  }
+
+  /** Claims a delivery ID once; false means the same event was already accepted. */
+  claimEvent(hookId: string, eventId: string, now = Date.now()): boolean {
+    if (!hookId || !eventId) return true
+    const events = this.#events.get(hookId) ?? new Map<string, number>()
+    for (const [id, at] of events) if (now - at > EVENT_TTL_MS) events.delete(id)
+    if (events.has(eventId)) return false
+    events.set(eventId, now)
+    while (events.size > MAX_EVENTS_PER_HOOK) {
+      const oldest = [...events.entries()].sort((a, b) => a[1] - b[1])[0]
+      if (!oldest) break
+      events.delete(oldest[0])
+    }
+    this.#events.set(hookId, events)
+    this.#save()
+    return true
   }
 
   recordRun(id: string, status: "ok" | "silent" | "failed", summary?: string, now = Date.now()): void {
@@ -174,7 +197,18 @@ export class WebhookStore {
 
   #load(): void {
     const parsed = readJsonObject(this.#path, (msg) => this.#log.warn(msg)) as Partial<WebhooksFile> | undefined
-    if (!parsed || !Array.isArray(parsed.hooks)) return
+    if (!parsed) return
+    if (parsed.events && typeof parsed.events === "object" && !Array.isArray(parsed.events)) {
+      for (const [hookId, raw] of Object.entries(parsed.events as Record<string, unknown>)) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue
+        const events = new Map<string, number>()
+        for (const [id, at] of Object.entries(raw as Record<string, unknown>)) {
+          if (typeof at === "number" && Number.isFinite(at)) events.set(id, at)
+        }
+        if (events.size > 0) this.#events.set(hookId, events)
+      }
+    }
+    if (!Array.isArray(parsed.hooks)) return
     const loaded: WebhookConfig[] = []
     for (const raw of parsed.hooks) {
       if (!raw || typeof raw !== "object") continue
@@ -209,7 +243,9 @@ export class WebhookStore {
 
   #save(): void {
     try {
-      const body: WebhooksFile = { version: 1, hooks: this.#hooks }
+      const events: Record<string, Record<string, number>> = {}
+      for (const [hookId, values] of this.#events) events[hookId] = Object.fromEntries(values)
+      const body: WebhooksFile = { version: 2, hooks: this.#hooks, events }
       writePrivateAtomic(this.#path, `${JSON.stringify(body, null, 2)}\n`)
     } catch (err) {
       this.#log.warn("failed to persist webhooks:", (err as Error).message)

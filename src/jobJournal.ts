@@ -22,13 +22,14 @@ const MAX_ENTRIES = 200
 
 export interface JournalEntry<T> {
   id: string
-  state: "queued" | "running"
+  state: "queued" | "running" | "paused"
   queuedAt: number
   payload: T
 }
 
 export interface RecoveryPlan<T> {
   resume: JournalEntry<T>[]
+  paused: JournalEntry<T>[]
   interrupted: JournalEntry<T>[]
   expired: JournalEntry<T>[]
 }
@@ -72,6 +73,20 @@ export class JobJournal<T> {
     this.#save()
   }
 
+  /** Persists a resumable pause. The payload is updated so partial output and workspace notes survive. */
+  checkpoint(id: string, payload: T, queuedAt = Date.now()): void {
+    if (this.#frozen) return
+    const existing = this.#entries.get(id)
+    if (existing) {
+      existing.state = "paused"
+      existing.payload = payload
+      existing.queuedAt = queuedAt
+    } else {
+      this.#entries.set(id, { id, state: "paused", queuedAt, payload })
+    }
+    this.#save()
+  }
+
   finished(id: string): void {
     if (this.#frozen || !this.#entries.delete(id)) return
     this.#save()
@@ -83,6 +98,24 @@ export class JobJournal<T> {
     let changed = false
     for (const [id, entry] of this.#entries) {
       if (entry.state === "queued" && match(entry.payload)) {
+        this.#entries.delete(id)
+        changed = true
+      }
+    }
+    if (changed) this.#save()
+  }
+
+  /** Cancels paused checkpoints as well; used by /stop rather than by the freeze controller. */
+  dropPaused(match: (payload: T) => boolean): void {
+    if (this.#frozen) return
+    let changed = false
+    const previous = this.#previous.filter((entry) => !(entry.state === "paused" && match(entry.payload)))
+    if (previous.length !== this.#previous.length) {
+      this.#previous = previous
+      changed = true
+    }
+    for (const [id, entry] of this.#entries) {
+      if (entry.state === "paused" && match(entry.payload)) {
         this.#entries.delete(id)
         changed = true
       }
@@ -142,9 +175,10 @@ export class JobJournal<T> {
 }
 
 export function planRecovery<T>(entries: JournalEntry<T>[], now: number, maxAgeMs = RESUME_MAX_AGE_MS): RecoveryPlan<T> {
-  const plan: RecoveryPlan<T> = { resume: [], interrupted: [], expired: [] }
+  const plan: RecoveryPlan<T> = { resume: [], paused: [], interrupted: [], expired: [] }
   for (const entry of [...entries].sort((a, b) => a.queuedAt - b.queuedAt)) {
-    if (entry.state === "running") plan.interrupted.push(entry)
+    if (entry.state === "paused") plan.paused.push(entry)
+    else if (entry.state === "running") plan.interrupted.push(entry)
     // A clock that jumped backwards makes an entry look newer, never older: resume it
     else if (now - entry.queuedAt <= maxAgeMs) plan.resume.push(entry)
     else plan.expired.push(entry)
@@ -167,7 +201,9 @@ function readEntries<T>(path: string, log: Logger): JournalEntry<T>[] {
         typeof entry === "object" &&
         entry !== null &&
         typeof (entry as JournalEntry<T>).id === "string" &&
-        ((entry as JournalEntry<T>).state === "queued" || (entry as JournalEntry<T>).state === "running") &&
+        ((entry as JournalEntry<T>).state === "queued" ||
+          (entry as JournalEntry<T>).state === "running" ||
+          (entry as JournalEntry<T>).state === "paused") &&
         Number.isFinite((entry as JournalEntry<T>).queuedAt) &&
         typeof (entry as JournalEntry<T>).payload === "object" &&
         (entry as JournalEntry<T>).payload !== null,

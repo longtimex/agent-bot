@@ -1,5 +1,5 @@
 import { redactSecrets } from "./ccswitch.js"
-import { readJsonObject, writePrivateAtomic } from "./jsonStore.js"
+import { createCoalescedJsonWriter, readJsonObject, type CoalescedJsonWriter } from "./jsonStore.js"
 import type { Logger } from "./logger.js"
 import { clip } from "./messages.js"
 import type { UsageOutcome } from "./usage.js"
@@ -81,6 +81,7 @@ function sanitizeEntry(value: unknown): HistoryEntry | undefined {
 export class TaskHistoryStore {
   readonly #path: string
   readonly #log: Logger
+  readonly #writer: CoalescedJsonWriter
   // Null prototype: chat keys come from the data file, and assigning "constructor"
   // or "__proto__" onto a normal object would create/replace the prototype instead
   // of a record, silently dropping that chat on the next save.
@@ -90,6 +91,11 @@ export class TaskHistoryStore {
   constructor(path: string, log: Logger) {
     this.#path = path
     this.#log = log
+    this.#writer = createCoalescedJsonWriter(
+      path,
+      () => JSON.stringify({ version: 1, chats: this.#chats } satisfies HistoryFile, null, 2),
+      { onError: (err) => this.#log.warn("failed to persist task history:", (err as Error).message) },
+    )
     this.#load()
   }
 
@@ -186,12 +192,7 @@ export class TaskHistoryStore {
   }
 
   #save(): void {
-    try {
-      const body: HistoryFile = { version: 1, chats: this.#chats }
-      writePrivateAtomic(this.#path, JSON.stringify(body, null, 2))
-    } catch (err) {
-      this.#log.warn("failed to persist task history:", (err as Error).message)
-    }
+    this.#writer.schedule()
   }
 }
 

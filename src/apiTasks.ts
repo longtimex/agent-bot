@@ -35,9 +35,13 @@ import { logApiTaskTerminal } from "./taskTerminalLog.js"
 import { JobJournal } from "./jobJournal.js"
 import { extractSecretRequests } from "./secretRequests.js"
 import { activeSecretVault, maskSecretValues } from "./secretVault.js"
+import { maskTaskSecrets as maskTaskSecretsFn } from "./taskSecrets.js"
 import { recoveredTasks, storedTask, type StoredApiTask } from "./apiTaskJournal.js"
 import { formatAppTaskNotice, type ChatTranscriptStore } from "./chatTranscript.js"
 import type { SettingsStore } from "./settings.js"
+import { activeFreezeController, type FreezeController } from "./freeze.js"
+import { buildResumePrompt, type TaskMode } from "./taskControl.js"
+import { workspaceChanges } from "./workspaceChanges.js"
 
 const MAX_API_ATTACHMENTS = 4
 const MIME_RE = /^[\w.+-]+\/[\w.+-]+$/
@@ -59,6 +63,8 @@ export interface TaskManagerDeps {
   ownerChatId?: number | (() => number | undefined)
   fetchMedia?: (target: string) => Promise<Buffer>
   appKey: string
+  /** Shared emergency-stop controller; blocking is also enforced centrally in engineCall. */
+  freeze?: FreezeController
   transcripts?: ChatTranscriptStore
   settings?: SettingsStore
   notifyOwner?: (text: string) => Promise<void>
@@ -74,6 +80,7 @@ export class ApiTaskManager {
   readonly #taskListeners = new Map<string, Set<(payload: string) => void>>()
   readonly #lastEmit = new Map<string, number>()
   readonly #opencodeHealth: OpencodeHealth
+  readonly #freeze?: FreezeController
   /** The queue on disk; see jobJournal.ts. */
   readonly #journal: JobJournal<StoredApiTask>
 
@@ -82,6 +89,10 @@ export class ApiTaskManager {
     this.#appKey = deps.appKey
     this.#opencodeHealth = new OpencodeHealth(() => deps.oc.health())
     this.#journal = new JobJournal<StoredApiTask>(resolve(deps.cfg.dataDir, "app-queued-tasks.json"), deps.log)
+    this.#freeze = deps.freeze ?? activeFreezeController()
+    this.#freeze?.onFreeze((status) => {
+      if (status.active) this.pauseAll(status.reason ?? "全局冻结")
+    })
     this.#recover()
   }
 
@@ -91,12 +102,23 @@ export class ApiTaskManager {
    * one is shown as ended with the reason and can be retried from its bubble.
    */
   #recover(): void {
-    const { resume, ended, summary } = recoveredTasks(this.#journal.takeRecovery())
+    // Paused records must remain in the on-disk previous-generation list: a second
+    // restart before the user resumes would otherwise make the checkpoint disappear.
+    const plan = this.#journal.peekRecovery()
+    const { resume, paused, ended, summary } = recoveredTasks(plan)
     for (const task of ended) this.#tasks.set(task.id, task)
+    for (const task of paused) this.#tasks.set(task.id, task)
     for (const task of resume) {
       this.#tasks.set(task.id, task)
       this.#chain(task)
     }
+    // Track resumed entries before removing their old records, so a crash during
+    // recovery cannot lose work. Paused entries intentionally stay recoverable.
+    this.#journal.completeRecovery([
+      ...plan.resume,
+      ...plan.interrupted,
+      ...plan.expired,
+    ].map((entry) => entry.id))
     if (summary) this.#deps.log.info(`app queue journal: ${summary}`)
   }
 
@@ -200,6 +222,7 @@ export class ApiTaskManager {
     text: string
     engine?: string
     model?: string
+    mode: TaskMode
     attachments?: SavedAttachment[]
     failed: string[]
   }> {
@@ -263,16 +286,22 @@ export class ApiTaskManager {
       const text = fields.get("text") ?? ""
       const engine = fields.get("engine") || undefined
       const model = fields.get("model") || undefined
+      const rawMode = fields.get("mode")
+      if (rawMode !== undefined && rawMode !== "run" && rawMode !== "dry-run") {
+        throw new ApiError(400, "mode 只能是 run 或 dry-run")
+      }
+      const mode: TaskMode = rawMode === "dry-run" ? "dry-run" : "run"
       if (text.length > 12_000) {
         throw new ApiError(400, "消息太长（上限 12000 字），请分段发送")
       }
       // A bad engine/model pin must not leave this request's uploads behind.
-      await this.#select(engine, model)
+      await this.#select(engine, model, mode)
       pruneInbox(this.#deps.cfg.inboxDir)
       return {
         text,
         engine,
         model,
+        mode,
         attachments: attachments.length > 0 ? attachments : undefined,
         failed,
       }
@@ -301,35 +330,38 @@ export class ApiTaskManager {
     saved?: SavedAttachment[],
     failed: string[] = [],
     discardOnError = true,
+    mode: TaskMode = "run",
   ): Promise<ApiTask> {
     try {
+      this.#guardNotFrozen()
       if (this.waitingCount() >= MAX_API_QUEUE) {
         throw new ApiError(409, `待处理消息过多（最多排队 ${MAX_API_QUEUE} 条），请等待当前任务完成或发送 /stop 取消。`)
       }
-      const selection = await this.#select(engineOverride, modelOverride)
+      const selection = await this.#select(engineOverride, modelOverride, mode)
       const promptText = failed.length > 0 ? [text, `[附件处理失败]\n${failed.join("\n")}`].filter(Boolean).join("\n\n") : text
-      return this.#submit(text, modelOverride, saved ?? [], promptText, selection)
+      return this.#submit(text, modelOverride, saved ?? [], promptText, selection, mode)
     } catch (err) {
       if (discardOnError) this.#discardSaved(saved)
       throw err
     }
   }
 
-  async submit(text: string, engineOverride?: string, modelOverride?: string, attachments?: ApiAttachment[]): Promise<ApiTask> {
+  async submit(text: string, engineOverride?: string, modelOverride?: string, attachments?: ApiAttachment[], mode: TaskMode = "run"): Promise<ApiTask> {
+    this.#guardNotFrozen()
     if (this.waitingCount() >= MAX_API_QUEUE) {
       throw new ApiError(409, `待处理消息过多（最多排队 ${MAX_API_QUEUE} 条），请等待当前任务完成或发送 /stop 取消。`)
     }
-    const selection = await this.#select(engineOverride, modelOverride)
+    const selection = await this.#select(engineOverride, modelOverride, mode)
     const { saved: savedAttachments, failed: saveFailed } = attachments
       ? this.#saveAttachments(attachments)
       : { saved: [], failed: [] }
     const promptText =
       saveFailed.length > 0 ? [text, `[附件处理失败]\n${saveFailed.join("\n")}`].filter(Boolean).join("\n\n") : text
-    return this.#submit(text, modelOverride, savedAttachments, promptText, selection)
+    return this.#submit(text, modelOverride, savedAttachments, promptText, selection, mode)
   }
 
   /** Validates the engine and model pin before any upload is persisted. */
-  async #select(engineOverride: string | undefined, modelOverride: string | undefined): Promise<{
+  async #select(engineOverride: string | undefined, modelOverride: string | undefined, mode: TaskMode): Promise<{
     engine: string
     autoEngine: boolean
     cliModel?: string
@@ -340,6 +372,9 @@ export class ApiTaskManager {
     const autoEngine = explicitEngine === undefined
     const profile = engine === "opencode" ? undefined : this.#deps.agents.registry.get(engine)
     if (!profile && engine !== "opencode") throw new ApiError(400, `未知的 Agent 引擎：${engine}`)
+    if (mode === "dry-run" && engine !== "opencode") {
+      throw new ApiError(400, "只读演练目前仅支持 OpenCode 引擎；CLI 引擎无法在服务端强制只读，请先切换到 OpenCode。")
+    }
     let modelRef: ResolvedModel | undefined
     let cliModel: string | undefined
     if (modelOverride) {
@@ -374,6 +409,7 @@ export class ApiTaskManager {
     savedAttachments: SavedAttachment[],
     promptText: string,
     selection: { engine: string; autoEngine: boolean; cliModel?: string; modelRef?: ResolvedModel },
+    mode: TaskMode,
   ): ApiTask {
     const id = `t${Date.now().toString(36)}${++this.#sequence}`
     // 历史会话 lists a conversation by its first prompt, whichever path later parks it
@@ -382,6 +418,8 @@ export class ApiTaskManager {
       id,
       key: this.#appKey,
       status: "queued",
+      runGeneration: 0,
+      mode,
       text: promptText,
       engine: selection.engine,
       autoEngine: selection.autoEngine,
@@ -399,24 +437,34 @@ export class ApiTaskManager {
   /** Puts a task at the end of its session's line, recorded on disk until it ends. */
   #chain(task: ApiTask): void {
     this.#journal.track(task.id, storedTask(task), task.createdAt)
+    const chainGeneration = task.runGeneration ?? 0
     const previous = this.#queues.get(task.key) ?? Promise.resolve()
     const run = previous.then(() => this.#runTask(task), () => this.#runTask(task))
     this.#queues.set(task.key, run)
     const cleanup = (): void => {
       if (this.#queues.get(task.key) === run) this.#queues.delete(task.key)
-      this.#journal.finished(task.id)
+      // A paused task may be resumed before its aborted run reaches cleanup. The old
+      // run must not checkpoint or finish the journal entry owned by the new generation.
+      if ((task.runGeneration ?? 0) !== chainGeneration) return
+      if (task.status === "paused") this.#journal.checkpoint(task.id, storedTask(task), task.pausedAt ?? task.createdAt)
+      else this.#journal.finished(task.id)
     }
     run.then(cleanup, cleanup)
   }
 
   async #runTask(task: ApiTask): Promise<void> {
-    if (task.status === "cancelled") return
+    if (task.status === "cancelled" || task.status === "paused") return
+    const runGeneration = task.runGeneration ?? 0
+    if (this.#freeze?.isFrozen) {
+      this.#pauseTask(task, `全局冻结：${this.#freeze.status.reason ?? "应急冻结"}`)
+      return
+    }
 
     // A brand-new session has no explicit engine and therefore starts on OpenCode. If that
     // engine cannot run (uninstalled, server down, or a CLI whose binary disappeared), every
     // task would fail in milliseconds before any model is reached. Only an implicit choice
     // may be replaced; a user who picked an engine keeps it, so the error stays truthful.
-    if (task.autoEngine && !task.model) {
+    if (task.autoEngine && !task.model && (task.mode ?? "run") !== "dry-run") {
       const choice = await resolveUsableEngine({
         engine: task.engine,
         explicit: false,
@@ -431,6 +479,10 @@ export class ApiTaskManager {
       // cancelled. Going on would flip it back to running and spend an Agent run nobody wants.
       if (this.#isCancelled(task)) return
     }
+    if ((task.runGeneration ?? 0) !== runGeneration || task.pauseRequested || this.#freeze?.isFrozen) {
+      if (this.#freeze?.isFrozen) this.#pauseTask(task, `全局冻结：${this.#freeze.status.reason ?? "应急冻结"}`)
+      return
+    }
     task.status = "running"
     task.startedAt = Date.now()
     this.#journal.started(task.id)
@@ -440,6 +492,9 @@ export class ApiTaskManager {
     const engine = task.engine
     const isOpencode = engine === "opencode"
     const started = Date.now()
+    const taskMode = task.mode ?? "run"
+    let staleRun = false
+    let dryRunChanged = false
     let outcome: UsageOutcome = "failed"
     let modelLabel: string | undefined
     let failureDetail: string | undefined
@@ -458,7 +513,7 @@ export class ApiTaskManager {
         modelLabel = opencodeModel?.label
       }
 
-      let input: { text: string; files: PromptFile[] } = { text: task.text, files: [] }
+      let input: { text: string; files: PromptFile[] } = { text: task.resumeText ?? task.text, files: [] }
       if (task.savedAttachments?.length) {
         const caps = isOpencode ? await this.#deps.oc.inputCapabilities(opencodeModel) : undefined
         const stt = await applyStt(
@@ -466,7 +521,7 @@ export class ApiTaskManager {
           { stt: this.#deps.cfg.stt, modelCapabilities: caps },
           { signal: controller.signal },
         )
-        input = buildAttachmentSections(task.text, { saved: stt.saved, failed: stt.errors, modelCapabilities: caps })
+        input = buildAttachmentSections(task.resumeText ?? task.text, { saved: stt.saved, failed: stt.errors, modelCapabilities: caps })
       }
 
       const reply = await callEngine(this.#engineDeps, {
@@ -476,19 +531,37 @@ export class ApiTaskManager {
         files: input.files,
         model: opencodeModel,
         cliModel: isOpencode ? undefined : (task.model ?? undefined),
+        mode: taskMode,
         signal: controller.signal,
         onProgress: (summary) => {
-          task.progress = summary
+          if ((task.runGeneration ?? 0) !== runGeneration) return
+          task.progress = maskSecretValues(summary)
           this.#emitTask(task)
         },
         // Pushed through the same throttled SSE frames as progress, so a fast stream costs at
         // most four frames a second
         onDraft: (text) => {
-          task.partial = text
+          if ((task.runGeneration ?? 0) !== runGeneration) return
+          task.partial = maskSecretValues(text)
           this.#emitTask(task)
         },
         onUsage: (u) => { tokenUsage = u },
+        onWorkspaceSnapshot: (snapshot) => {
+          if ((task.runGeneration ?? 0) !== runGeneration) return
+          task.workspaceSnapshot = snapshot
+        },
+        onWorkspaceChanges: (summary) => {
+          if ((task.runGeneration ?? 0) !== runGeneration) return
+          if (taskMode === "dry-run") dryRunChanged = true
+          task.checkpoint = task.checkpoint ? { ...task.checkpoint, workspace: summary } : undefined
+        },
       })
+      if ((task.runGeneration ?? 0) !== runGeneration || task.pauseRequested) {
+        staleRun = true
+        outcome = "cancelled"
+        failureDetail = "任务已暂停；旧执行结果未写入任务状态"
+        return
+      }
       // `[[secret: NAME]]` becomes a card in the App instead of text the user has to decode
       const asked = extractSecretRequests(reply)
       const settled = this.#settleReply(asked.text)
@@ -496,29 +569,49 @@ export class ApiTaskManager {
       if (asked.requests.length > 0) {
         task.secretRequests = asked.requests.map((request) => ({ ...request, provided: vault?.has(task.key, request.name) ?? false }))
       }
-      task.reply = settled.text
+      task.reply = maskSecretValues(settled.text)
       task.media = settled.media
-      task.status = "done"
-      outcome = "ok"
+      if (taskMode === "dry-run" && dryRunChanged) {
+        task.status = "failed"
+        task.errorCode = "DRY_RUN_NOT_READ_ONLY"
+        task.error = "只读演练期间检测到工作区改动；为保护仓库，本次演练标记为失败，请检查 /diff。"
+        failureDetail = task.error
+        outcome = "failed"
+      } else {
+        task.status = "done"
+        outcome = "ok"
+      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err)
-      if (/已取消当前任务/.test(detail)) {
+      const safeDetail = maskSecretValues(detail)
+      staleRun = (task.runGeneration ?? 0) !== runGeneration
+      if (staleRun) {
+        outcome = "cancelled"
+        failureDetail = "任务已暂停；旧执行未覆盖新状态"
+      } else if (task.pauseRequested) {
+        this.#pauseTask(task, task.checkpoint?.reason ?? "用户暂停")
+        outcome = "cancelled"
+        failureDetail = "任务已暂停并保存检查点"
+      } else if (/已取消当前任务/.test(detail)) {
         task.status = "cancelled"
         task.errorCode = "TASK_CANCELLED"
-        failureDetail = redactSecrets(detail).replace(/\s+/g, " ").slice(0, 300)
+        failureDetail = redactSecrets(safeDetail).replace(/\s+/g, " ").slice(0, 300)
         outcome = "cancelled"
       } else {
         task.status = "failed"
-        task.error = redactSecrets(detail).slice(0, 2000)
+        task.error = redactSecrets(safeDetail).slice(0, 2000)
         task.errorCode = classifyTaskError(detail)
         failureDetail = task.error
       }
     } finally {
-      task.finishedAt = Date.now()
-      task.controller = undefined
-      // The preview has done its job: the reply (or the error) is what the bubble shows now
-      task.partial = undefined
-      const promptForLog = task.text || this.#attachmentSummary(task.savedAttachments)
+      if (!staleRun && (task.runGeneration ?? 0) === runGeneration) {
+        task.finishedAt = Date.now()
+        task.controller = undefined
+        if (!task.pauseRequested) task.partial = undefined
+        task.resumeText = undefined
+        task.workspaceSnapshot = undefined
+      }
+      const promptForLog = maskSecretValues(task.text || this.#attachmentSummary(task.savedAttachments))
       const elapsedMs = Date.now() - started
       this.#deps.usage.record(task.key, { engine, model: modelLabel, ms: elapsedMs, outcome, tokens: tokenUsage })
       this.#deps.history.record(task.key, {
@@ -536,6 +629,7 @@ export class ApiTaskManager {
       logApiTaskTerminal(
         {
           log: this.#deps.log,
+          mask: maskSecretValues,
           session: (engine) => this.#deps.store.getCliSession(task.key, engine) ?? this.#deps.store.get(task.key),
         },
         task,
@@ -543,8 +637,8 @@ export class ApiTaskManager {
         failureDetail,
         started,
       )
-      // One terminal snapshot (reply/error + status + finishedAt) for SSE subscribers
-      this.#emitTask(task, true)
+      // One terminal snapshot for the execution that still owns the task.
+      if (!staleRun && (task.runGeneration ?? 0) === runGeneration) this.#emitTask(task, true)
     }
   }
 
@@ -607,6 +701,12 @@ export class ApiTaskManager {
       } else if (task.status === "running") {
         task.controller?.abort()
         stopped.push(task.id)
+      } else if (task.status === "paused") {
+        this.#journal.dropPaused((payload) => payload.id === task.id)
+        task.status = "cancelled"
+        task.errorCode = "TASK_CANCELLED"
+        task.finishedAt = Date.now()
+        stopped.push(task.id)
       }
     }
     return { stopped }
@@ -646,7 +746,7 @@ export class ApiTaskManager {
         // A broken subscriber is dropped by its own close handler
       }
     }
-    const terminal = task.status === "done" || task.status === "failed" || task.status === "cancelled"
+    const terminal = task.status === "done" || task.status === "failed" || task.status === "cancelled" || task.status === "paused"
     if (terminal) {
       this.#taskListeners.delete(task.id)
       this.#lastEmit.delete(task.id)
@@ -696,7 +796,7 @@ export class ApiTaskManager {
       // state rather than pattern-matching the serialized frame: today the frame's escaping keeps
       // a CLI that prints {"status":"done"} from matching, but any change to how the frame is
       // built would turn that coincidence into a live stream cut at its first frame.
-      if (task.status === "done" || task.status === "failed" || task.status === "cancelled") {
+      if (task.status === "done" || task.status === "failed" || task.status === "cancelled" || task.status === "paused") {
         // The terminal frame may still be waiting for drain; end only once it is flushed
         if (blocked) endAfterDrain = true
         else cleanup()
@@ -739,7 +839,7 @@ export class ApiTaskManager {
   }
 
   view(task: ApiTask): ApiTaskView {
-    const { controller: _controller, key: _key, autoEngine: _autoEngine, savedAttachments, media, ...view } = task
+    const { controller: _controller, key: _key, autoEngine: _autoEngine, savedAttachments, media, pauseRequested: _pauseRequested, runGeneration: _runGeneration, resumeText: _resumeText, workspaceSnapshot: _workspaceSnapshot, ...view } = task
     // A value given through 安全输入 never goes back out, whatever the Agent echoed
     const mask = (text?: string): string | undefined => (text === undefined ? undefined : maskSecretValues(text))
     return {
@@ -748,6 +848,9 @@ export class ApiTaskManager {
       partial: mask(view.partial),
       progress: mask(view.progress),
       error: mask(view.error),
+      mode: task.mode ?? "run",
+      resumeCount: task.resumeCount ?? 0,
+      canResume: task.status === "paused",
       ...(savedAttachments?.length ? { attachmentCount: savedAttachments.length } : {}),
       ...(media?.length
         ? {
@@ -879,6 +982,98 @@ export class ApiTaskManager {
     return [...this.#tasks.values()].filter((task) => task.status === "queued" || task.status === "running")
   }
 
+  /** Pauses a queued task immediately, or asks a running task to stop at the next safe boundary. */
+  pauseTask(id: string): ApiTask {
+    const task = this.#tasks.get(id)
+    if (!task || task.key !== this.#appKey) throw new ApiError(404, "任务不存在或已被清理")
+    if (task.status === "paused") return task
+    if (task.status !== "queued" && task.status !== "running") throw new ApiError(409, "任务已经结束，无法暂停")
+    this.#pauseTask(task, "用户暂停")
+    return task
+  }
+
+  /** Requeues the same task id from its checkpoint. */
+  resumeTask(id: string): ApiTask {
+    this.#guardNotFrozen()
+    const task = this.#tasks.get(id)
+    if (!task || task.key !== this.#appKey) throw new ApiError(404, "任务不存在或已被清理")
+    if (task.status !== "paused") throw new ApiError(409, "只有已暂停的任务可以继续")
+    if (this.waitingCount() >= MAX_API_QUEUE) {
+      throw new ApiError(409, `待处理消息过多（最多排队 ${MAX_API_QUEUE} 条），请等待当前任务完成。`)
+    }
+    const checkpoint = task.checkpoint ?? { pausedAt: Date.now(), reason: "检查点" }
+    task.resumeCount = (task.resumeCount ?? 0) + 1
+    task.resumeText = buildResumePrompt(task.text, checkpoint, task.resumeCount)
+    task.pauseRequested = false
+    task.status = "queued"
+    task.error = undefined
+    task.errorCode = undefined
+    task.finishedAt = undefined
+    task.pausedAt = undefined
+    task.partial = checkpoint.partial
+    task.progress = "已从检查点排队，准备继续"
+    this.#journal.track(task.id, storedTask(task), task.createdAt)
+    this.#journal.completeRecovery([task.id])
+    this.#chain(task)
+    this.#emitTask(task, true)
+    return task
+  }
+
+  /** Emergency pause: keep every runnable task as a resumable checkpoint. */
+  pauseAll(reason: string): { paused: string[] } {
+    const paused: string[] = []
+    for (const task of this.#tasks.values()) {
+      if (task.key !== this.#appKey) continue
+      if (task.status === "queued" || task.status === "running") {
+        this.#pauseTask(task, reason)
+        paused.push(task.id)
+      }
+    }
+    return { paused }
+  }
+
+  #guardNotFrozen(): void {
+    if (this.#freeze?.isFrozen) {
+      throw new ApiError(409, `系统已全局冻结（${this.#freeze.status.reason ?? "应急冻结"}），请先解除冻结。`)
+    }
+  }
+
+  #pauseTask(task: ApiTask, reason: string): void {
+    if (task.status === "cancelled" || task.status === "done" || task.status === "failed" || task.status === "paused") return
+    const now = Date.now()
+    let workspace: string | undefined
+    if (task.workspaceSnapshot) {
+      try {
+        workspace = workspaceChanges.finish(task.key, task.workspaceSnapshot, task.engine)
+      } catch (err) {
+        this.#deps.log.warn("failed to capture paused workspace:", err instanceof Error ? err.message : String(err))
+      }
+    }
+    task.runGeneration = (task.runGeneration ?? 0) + 1
+    task.pauseRequested = true
+    task.pausedAt = now
+    task.checkpoint = {
+      pausedAt: now,
+      reason,
+      ...(task.progress ? { progress: task.progress } : {}),
+      ...(task.partial ? { partial: task.partial } : {}),
+      ...(workspace ? { workspace } : {}),
+    }
+    task.status = "paused"
+    task.progress = maskSecretValues(reason)
+    maskTaskSecretsFn(task)
+    task.controller?.abort()
+    this.#journal.checkpoint(task.id, storedTask(task), now)
+    this.#emitTask(task, true)
+  }
+
+  maskTaskSecrets(id: string): void {
+    const task = this.#tasks.get(id)
+    if (!task || task.key !== this.#appKey) return
+    maskTaskSecretsFn(task)
+    if (task.status === "paused") this.#journal.checkpoint(task.id, storedTask(task), task.pausedAt ?? task.createdAt)
+  }
+
   get total(): number {
     return this.#tasks.size
   }
@@ -890,6 +1085,13 @@ export class ApiTaskManager {
       this.#cancelQueued(task)
     } else if (task.status === "running") {
       task.controller?.abort()
+    } else if (task.status === "paused") {
+      this.#journal.dropPaused((payload) => payload.id === task.id)
+      task.status = "cancelled"
+      task.errorCode = "TASK_CANCELLED"
+      task.finishedAt = Date.now()
+      task.pausedAt = undefined
+      this.#emitTask(task, true)
     } else {
       throw new ApiError(409, "任务已经结束")
     }

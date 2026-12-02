@@ -4,10 +4,15 @@ import type { IncomingMessage } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Readable } from "node:stream"
+import { execFileSync } from "node:child_process"
 import test from "node:test"
 import { ApiError, type ApiRequestContext } from "../src/apiCore.js"
 import { ApiTaskManager } from "../src/apiTasks.js"
 import { SessionStore } from "../src/store.js"
+import { FreezeController } from "../src/freeze.js"
+import { configureOpencodeSupervisor } from "../src/opencodeSupervisor.js"
+import { configureSecretVault, type SecretVault } from "../src/secretVault.js"
+import { configureApprovalManager } from "../src/approvals.js"
 
 const log = { debug() {}, info() {}, warn() {}, error() {} }
 
@@ -37,7 +42,7 @@ function makeManager(
     } as never,
     agents: {
       registry: {
-        get: () => undefined,
+        get: (id: string) => (id === "codex" ? { id: "codex", label: "Codex", bin: "codex" } : undefined),
         resolveModel: () => undefined,
         modelLabel: () => "m",
         label: () => "OpenCode",
@@ -135,10 +140,18 @@ function makeFallbackManager(
   return Object.assign(manager, { logs, prompted })
 }
 
+async function waitForRunning(manager: ApiTaskManager, id: string): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (manager.get(id)?.status === "running") return
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  throw new Error(`task ${id} did not start`)
+}
+
 async function waitForSettled(manager: ApiTaskManager, id: string): Promise<void> {
   for (let i = 0; i < 100; i++) {
     const status = manager.get(id)?.status
-    if (status === "done" || status === "failed" || status === "cancelled") return
+    if (status === "done" || status === "failed" || status === "cancelled" || status === "paused") return
     await new Promise((resolve) => setImmediate(resolve))
   }
   throw new Error(`task ${id} did not settle`)
@@ -567,6 +580,275 @@ test("a failed API task persists its error code and redacted detail in history",
     assert.equal(history?.errorCode, "CLI_ARGUMENT_INVALID")
     assert.match(String(history?.detail), /unexpected argument/)
     assert.doesNotMatch(String(history?.detail), /SECRET123/, "history must not persist credentials")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+function initGitRepo(dir: string) {
+  execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" })
+  execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=test", "commit", "--allow-empty", "-m", "init"], { cwd: dir, stdio: "ignore" })
+}
+
+function makeControlledTaskManager(dir: string, freeze?: FreezeController, behaviour: { delayedAbort?: boolean } = {}) {
+  configureOpencodeSupervisor(undefined)
+  configureApprovalManager(undefined)
+  const calls: Array<{ text: string; agent?: string; signal?: AbortSignal }> = []
+  let release: ((value: string) => void) | undefined
+  let startedResolve: (() => void) | undefined
+  let started = new Promise<void>((resolve) => { startedResolve = resolve })
+  const store = new SessionStore(join(dir, "sessions.json"), log)
+  const manager = new ApiTaskManager({
+    cfg: {
+      dataDir: dir,
+      inboxDir: join(dir, "inbox"),
+      outboxDir: join(dir, "outbox"),
+      maxInputBytes: 0,
+      maxMediaBytes: 1024,
+      stt: undefined,
+      taskTimeoutMs: 60_000,
+      taskMaxTimeoutMs: 60_000,
+      opencode: { agent: "assistant" },
+    } as never,
+    agents: {
+      workDir: () => dir,
+      registry: {
+        get: (id: string) => (id === "codex" ? { id: "codex", label: "Codex", bin: "codex" } : undefined),
+        resolveModel: () => undefined,
+        modelLabel: () => "m",
+        label: () => "OpenCode",
+        list: () => [{ id: "codex", label: "Codex", bin: "codex" }],
+        binPath: () => undefined,
+      },
+      prompt: async () => { throw new Error("CLI should not be used") },
+    } as never,
+    oc: {
+      health: async () => true,
+      createSession: async () => "ses-control",
+      inputCapabilities: async () => undefined,
+      subscribeSession: () => () => {},
+      abortSession: async () => {},
+      prompt: async (_session: string, text: string, options: { agent?: string; signal?: AbortSignal }) => {
+        const call = calls.length + 1
+        calls.push({ text, agent: options.agent, signal: options.signal })
+        startedResolve?.()
+        startedResolve = undefined
+        if (text.includes("立即返回")) return "演练计划"
+        return new Promise<string>((resolve, reject) => {
+          release = resolve
+          const cancel = () => {
+            // Simulate an engine that acknowledges an abort only after its output has
+            // already been produced. The resumed generation must ignore that stale reply.
+            if (behaviour.delayedAbort && call === 1) setTimeout(() => resolve("旧执行结果"), 30)
+            else reject(new Error("已取消当前任务。"))
+          }
+          if (options.signal?.aborted) cancel()
+          else options.signal?.addEventListener("abort", cancel, { once: true })
+        })
+      },
+    } as never,
+    store: store as never,
+    log,
+    usage: { record: () => {} } as never,
+    history: { record: () => {} } as never,
+    models: { resolveModel: (raw: string) => ({ providerID: "custom", modelID: raw, label: raw }) } as never,
+    ownerChatId: 42,
+    appKey: "api:app",
+    freeze,
+  })
+  return {
+    manager,
+    calls,
+    waitUntilStarted: async () => {
+      await started
+      started = new Promise<void>((resolve) => { startedResolve = resolve })
+    },
+    release: () => release?.("完成"),
+  }
+}
+
+test("a running App task can be paused into a checkpoint and resumed under the same id", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bot-task-pause-"))
+  try {
+    const control = makeControlledTaskManager(dir)
+    const task = await control.manager.submit("执行长任务")
+    await control.waitUntilStarted()
+    control.manager.pauseTask(task.id)
+
+    await waitForSettled(control.manager, task.id)
+    const paused = control.manager.get(task.id)!
+    assert.equal(paused.status, "paused")
+    assert.equal(control.manager.view(paused).canResume, true)
+    assert.equal(paused.checkpoint?.reason, "用户暂停")
+    assert.ok(paused.pauseRequested)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const restarted = makeControlledTaskManager(dir)
+    assert.equal(restarted.manager.get(task.id)?.status, "paused", "a restart must keep the checkpoint")
+    const resumed = restarted.manager.resumeTask(task.id)
+    assert.equal(resumed.id, task.id)
+    assert.equal(resumed.status, "queued")
+    assert.equal(resumed.resumeCount, 1)
+    assert.match(resumed.resumeText ?? "", /从检查点继续任务/)
+
+    await waitForRunning(restarted.manager, task.id)
+
+    restarted.manager.stopTask(task.id)
+    await waitForSettled(restarted.manager, task.id)
+    assert.equal(restarted.manager.get(task.id)?.status, "cancelled")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("dry-run uses the planner agent and rejects non-OpenCode engines before saving work", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bot-task-dry-run-"))
+  try {
+    initGitRepo(dir)
+    const control = makeControlledTaskManager(dir)
+    const task = await control.manager.submit("立即返回：升级依赖", undefined, undefined, undefined, "dry-run")
+
+    await waitForSettled(control.manager, task.id)
+    assert.equal(control.manager.get(task.id)?.status, "done")
+    assert.equal(control.calls[0]?.agent, "planner")
+    assert.match(control.calls[0]?.text ?? "", /只读演练模式/)
+    assert.match(control.calls[0]?.text ?? "", /升级依赖/)
+    await assert.rejects(
+      () => control.manager.submit("用 CLI 演练", "codex", undefined, undefined, "dry-run"),
+      /只读演练目前仅支持 OpenCode/,
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("global freeze blocks new App tasks and pauses current ones", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bot-task-freeze-"))
+  try {
+    const freeze = new FreezeController(join(dir, "freeze.json"), log)
+    const control = makeControlledTaskManager(dir, freeze)
+    const task = await control.manager.submit("运行中任务")
+    await control.waitUntilStarted()
+    freeze.freeze("测试应急冻结")
+    await waitForSettled(control.manager, task.id)
+    assert.equal(control.manager.get(task.id)?.status, "paused")
+    await assert.rejects(() => control.manager.submit("不应启动"), /全局冻结/)
+    freeze.unfreeze()
+    assert.doesNotThrow(() => control.manager.resumeTask(task.id))
+    await waitForRunning(control.manager, task.id)
+    control.manager.stopTask(task.id)
+    await waitForSettled(control.manager, task.id)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("dry-run refuses a workspace without a Git snapshot", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bot-task-dry-run-no-git-"))
+  try {
+    const control = makeControlledTaskManager(dir)
+    const task = await control.manager.submit("立即返回：只读演练", undefined, undefined, undefined, "dry-run")
+    await waitForSettled(control.manager, task.id)
+    const settled = control.manager.get(task.id)!
+    assert.equal(settled.status, "failed")
+    assert.equal(settled.errorCode, "DRY_RUN_UNSUPPORTED")
+    assert.match(settled.error ?? "", /Git 工作区/)
+    assert.equal(control.calls.length, 0, "the engine must not start without a verifiable snapshot")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a paused App task survives repeated restarts with the same checkpoint", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bot-task-paused-restart-"))
+  try {
+    writeFileSync(
+      join(dir, "app-queued-tasks.json"),
+      JSON.stringify({
+        version: 1,
+        entries: [{
+          id: "t-paused",
+          state: "paused",
+          queuedAt: 1,
+          payload: {
+            id: "t-paused",
+            key: "api:app",
+            mode: "run",
+            text: "继续处理",
+            engine: "opencode",
+            autoEngine: false,
+            createdAt: 1,
+            pausedAt: 1,
+            progress: "已处理一半",
+            checkpoint: { pausedAt: 1, reason: "用户暂停", progress: "已处理一半" },
+          },
+        }],
+      }),
+    )
+    for (let restart = 0; restart < 2; restart += 1) {
+      const manager = makeManager(dir, undefined)
+      const restored = manager.get("t-paused")
+      assert.equal(restored?.status, "paused", `restart ${restart + 1} must keep the pause`)
+      assert.equal(restored?.checkpoint?.reason, "用户暂停")
+      assert.equal(restored?.progress, "已处理一半")
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("paused checkpoints redact secret values from views and the journal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bot-task-secret-checkpoint-"))
+  const secret = "sk-live-checkpoint-123456"
+  const fakeVault = {
+    mask: (text: string) => text.split(secret).join("***"),
+    materialize: () => () => {},
+    has: () => false,
+  } as unknown as SecretVault
+  configureSecretVault(fakeVault)
+  try {
+    const control = makeControlledTaskManager(dir)
+    const task = await control.manager.submit("执行需要密钥的任务")
+    await control.waitUntilStarted()
+    task.text = `执行需要密钥的任务 ${secret}`
+    task.progress = `正在调用 ${secret}`
+    task.partial = `已输出 ${secret}`
+    task.reply = `回显 ${secret}`
+    task.error = `失败 ${secret}`
+    task.secretRequests = [{ name: "GITHUB_TOKEN", purpose: `使用 ${secret}`, provided: false }]
+    control.manager.pauseTask(task.id)
+    await waitForSettled(control.manager, task.id)
+    const paused = control.manager.get(task.id)!
+    const view = control.manager.view(paused)
+    assert.doesNotMatch(JSON.stringify(view), new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+    assert.doesNotMatch(JSON.stringify(paused.checkpoint), new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+    const journalPath = join(dir, "app-queued-tasks.json")
+    assert.ok(existsSync(journalPath), "paused checkpoint must be persisted")
+    assert.doesNotMatch(readFileSync(journalPath, "utf8"), /sk-live-checkpoint-123456/)
+  } finally {
+    configureSecretVault(undefined)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+test("a late stale run cannot overwrite a resumed task", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bot-task-stale-run-"))
+  try {
+    const control = makeControlledTaskManager(dir, undefined, { delayedAbort: true })
+    const task = await control.manager.submit("执行长任务")
+    await control.waitUntilStarted()
+    control.manager.pauseTask(task.id)
+    await waitForSettled(control.manager, task.id)
+    assert.equal(control.manager.get(task.id)?.status, "paused")
+
+    control.manager.resumeTask(task.id)
+    await control.waitUntilStarted()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    const resumed = control.manager.get(task.id)!
+    assert.equal(resumed.status, "running")
+    assert.equal(resumed.reply, undefined, "the old generation's reply must be ignored")
+
+    control.manager.stopTask(task.id)
+    await waitForSettled(control.manager, task.id)
+    assert.equal(control.manager.get(task.id)?.status, "cancelled")
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

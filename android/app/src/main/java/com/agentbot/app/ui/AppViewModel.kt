@@ -17,77 +17,9 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
-import com.agentbot.app.data.AccountCategory
-import com.agentbot.app.data.AgentCustomModel
-import com.agentbot.app.data.AgentProviderConfig
-import com.agentbot.app.data.AppNotice
-import com.agentbot.app.data.AccountEntry
-import com.agentbot.app.data.AgentActionResult
-import com.agentbot.app.data.AccessResult
-import com.agentbot.app.data.AliasEntry
-import com.agentbot.app.data.AgentInfo
-import com.agentbot.app.data.AndroidReleaseInfo
-import com.agentbot.app.data.ArchivedSession
-import com.agentbot.app.data.ApiClient
-import com.agentbot.app.data.ApiException
-import com.agentbot.app.data.AttachmentLimits
-import com.agentbot.app.data.Diagnostics
-import com.agentbot.app.data.LocalStore
-import com.agentbot.app.data.OutboxEntry
+import com.agentbot.app.data.*
 import com.agentbot.app.widget.QuickEntry
 import com.agentbot.app.widget.WidgetStateStore
-import com.agentbot.app.data.LogTail
-import com.agentbot.app.data.MagpieSpec
-import com.agentbot.app.data.MagpieOverview
-import com.agentbot.app.data.MediaCache
-import com.agentbot.app.data.PendingAttachment
-import com.agentbot.app.data.Peer
-import com.agentbot.app.data.ProxyInfo
-import com.agentbot.app.data.BotCommand
-import com.agentbot.app.data.AgentBinding
-import com.agentbot.app.data.CcExecCommand
-import com.agentbot.app.data.CcProviderDraft
-import com.agentbot.app.data.CcProviderMeta
-import com.agentbot.app.data.CcStatus
-import com.agentbot.app.data.CcViewSpec
-import com.agentbot.app.data.ConfigView
-import com.agentbot.app.data.Connection
-import com.agentbot.app.data.CustomModel
-import com.agentbot.app.data.DirInfo
-import com.agentbot.app.data.DirListing
-import com.agentbot.app.data.HelpView
-import com.agentbot.app.data.HermesMemory
-import com.agentbot.app.data.HistoryEntry
-import com.agentbot.app.data.Health
-import com.agentbot.app.data.ModelChoices
-import com.agentbot.app.data.ModelEntry
-import com.agentbot.app.data.ModelTestResult
-import com.agentbot.app.data.NotConfiguredException
-import com.agentbot.app.data.OpsResult
-import com.agentbot.app.data.Reminder
-import com.agentbot.app.data.Schedule
-import com.agentbot.app.data.SecretRequest
-import com.agentbot.app.data.SentAttachment
-import com.agentbot.app.data.ShareIntents
-import com.agentbot.app.data.ServerInfo
-import com.agentbot.app.data.ReleaseInfo
-import com.agentbot.app.data.ServiceStatus
-import com.agentbot.app.data.Session
-import com.agentbot.app.data.StartupCheck
-import com.agentbot.app.data.SettingsRepository
-import com.agentbot.app.data.Status
-import com.agentbot.app.data.Task
-import com.agentbot.app.data.DailyReport
-import com.agentbot.app.data.TaskMedia
-import com.agentbot.app.data.TaskNotifier
-import com.agentbot.app.data.Usage
-import com.agentbot.app.data.UsageTrendDay
-import com.agentbot.app.data.WorkspaceDiff
-import com.agentbot.app.data.BudgetStatus
-import com.agentbot.app.data.ApprovalsView
-import com.agentbot.app.data.WebhooksView
-import com.agentbot.app.data.decodeMediaFile
-import com.agentbot.app.data.mediaMime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -116,6 +48,8 @@ data class ChatMessage(
     val errorCode: String? = null,
     /** Actual engine chosen for this task and any fallback explanation from the server. */
     val engineNote: String? = null,
+    /** True for a read-only preview task. */
+    val dryRun: Boolean = false,
     /** Live progress line reported by the server while the task runs. */
     val progress: String? = null,
     /** The answer so far while it is being written; never persisted, the reply replaces it. */
@@ -164,15 +98,16 @@ sealed interface Screen {
     data object Config : Screen
     data object Status : Screen
     data object Help : Screen
+    data object Browser : Screen
     data object Settings : Screen
 }
 
 class AppViewModel(
-    private val settings: SettingsRepository,
+    internal val settings: SettingsRepository,
     context: Context,
 ) : ViewModel() {
-    private val appContext = context.applicationContext
-    private val api = ApiClient()
+    internal val appContext = context.applicationContext
+    internal val api = ApiClient()
 
     /**
      * The server's clock, for labels built from server timestamps (`startedAt`, `lastAt`, a history
@@ -181,39 +116,39 @@ class AppViewModel(
     fun serverNow(): Long = api.serverNow()
 
     var screen by mutableStateOf<Screen>(Screen.Chat)
-        private set
+        internal set
 
     var configured by mutableStateOf(settings.connection() != null)
-        private set
+        internal set
 
     /** Configured server address, shown alongside server-reported pairing info. */
     val serverUrl: String get() = settings.baseUrl
 
     var serverInfo by mutableStateOf<ServerInfo?>(null)
-        private set
+        internal set
 
     var helpView by mutableStateOf<HelpView?>(null)
-        private set
+        internal set
 
     /** A failed help read must not leave the page spinning on "正在加载帮助…". */
     var helpError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Distinguishes first load from a failed refresh when [helpView] is still null. */
     var helpBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** Selected `/help` tab: basic, full or cc. */
     var helpSection by mutableStateOf("basic")
-        private set
+        internal set
 
     /** Command words the bot answers, as listed by the server next to the help copy. */
     var botCommands by mutableStateOf<List<BotCommand>>(emptyList())
-        private set
+        internal set
 
     /** Extra words that run a listed command, e.g. `tz` for `timezone`. */
     var botAliases by mutableStateOf<Map<String, String>>(emptyMap())
-        private set
+        internal set
 
     /**
      * The banner both ends share: the ViewModel fills it from failed calls, and screens write
@@ -230,38 +165,48 @@ class AppViewModel(
     var connectionProbeError by mutableStateOf<String?>(null)
 
     var session by mutableStateOf<Session?>(null)
-        private set
+        internal set
+
+    /** Server-wide emergency stop. A frozen server rejects new tasks until explicitly thawed. */
+    var freezeState by mutableStateOf(FreezeStatus())
+        internal set
+    /** Server-side browser viewer state; behaviour lives in AppViewModelBrowser.kt. */
+    internal val browserState = BrowserUiState()
+
+    /** When true, the next chat message is submitted as an OpenCode-only read-only preview. */
+    var dryRunNext by mutableStateOf(false)
+        internal set
 
     /** The Bot's other live sessions — normally the Telegram chat this App shadows. */
     var peers by mutableStateOf<List<Peer>>(emptyList())
-        private set
+        internal set
 
     var health by mutableStateOf<Health?>(null)
-        private set
+        internal set
 
     var messages by mutableStateOf<List<ChatMessage>>(emptyList())
-        private set
+        internal set
 
     /** Task the chat should scroll to and highlight (set from a completion notification). */
     var focusTaskId by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Decoded reply images keyed "taskId/index"; bubbles request them the first time they show. */
     var mediaImages by mutableStateOf<Map<String, Bitmap>>(emptyMap())
-        private set
+        internal set
 
     /** Media keys that failed to download or decode. */
     var mediaErrors by mutableStateOf<Set<String>>(emptySet())
-        private set
+        internal set
 
     /** Human-readable reason per failed media key; the bubble shows it instead of a dead spinner. */
     var mediaErrorDetails by mutableStateOf<Map<String, String>>(emptyMap())
-        private set
+        internal set
 
     private val mediaLoads = mutableSetOf<String>()
 
     var busy by mutableStateOf(false)
-        private set
+        internal set
 
     /**
      * The server refuses session rewiring (`/new`, `/model`, `/dir`, peers follow) while a
@@ -274,28 +219,28 @@ class AppViewModel(
         }
 
     var agents by mutableStateOf<List<AgentInfo>>(emptyList())
-        private set
+        internal set
 
     /** A failed engine read must not look like a bot that has no engines. */
     var agentsError by mutableStateOf<String?>(null)
 
     /** The explicit default; null means the server picks the first installed CLI. */
     var defaultEngine by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** What an unset key actually runs on, used to mark one card in the list. */
     var effectiveDefaultEngine by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var modelChoices by mutableStateOf(ModelChoices())
-        private set
+        internal set
 
     /** A failed model read must not look like an engine that supports no models. */
     var modelsError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var modelsLoading by mutableStateOf(false)
-        private set
+        internal set
 
     /** The session engine's switchable models; `hint` explains an engine that lists none. */
     val models: List<ModelEntry> get() = modelChoices.models
@@ -315,92 +260,99 @@ class AppViewModel(
         }
 
     var customModels by mutableStateOf<List<CustomModel>>(emptyList())
-        private set
+        internal set
 
     /** Only a completed read may show "还没有自定义模型". */
     var customModelsError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** A rejected add/bind/delete stays on the model page, where the action was started. */
     var modelActionError by mutableStateOf<String?>(null)
 
     /** The last add/bind failure came from the form itself, so its dialog shows the reason. */
     var modelDraftRejected by mutableStateOf(false)
-        private set
+        internal set
 
     var agentBindings by mutableStateOf<List<AgentBinding>>(emptyList())
-        private set
+        internal set
 
     var modelBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** First custom-model read is in flight; the empty state is withheld until it finishes. */
     var customModelsBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** Set when a delete is blocked by in-use bindings; the dialog offers a force delete. */
     var modelDeleteBlocked by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var modelDeleteBlockedKey by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var ccStatus by mutableStateOf<CcStatus?>(null)
-        private set
+        internal set
 
     /** True once status, views and commands came from one completed catalog read. */
     var ccCatalogReady by mutableStateOf(false)
-        private set
+        internal set
 
     /** Why the last catalog read failed; a pending `/cc` must report this instead of using stale rows. */
     var ccCatalogError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Mutating `/cc` commands the server allowlists; rendered as the danger zone. */
     var ccCommands by mutableStateOf<List<CcExecCommand>>(emptyList())
-        private set
+        internal set
 
     /** Read-only `/cc` views the server offers; some want an id or keyword. */
     var ccViews by mutableStateOf<List<CcViewSpec>>(emptyList())
-        private set
+        internal set
 
     /** Values for the provider create form; fetched when the form opens. */
     var ccProviderMeta by mutableStateOf<CcProviderMeta?>(null)
-        private set
+        internal set
 
     /** A cc-switch sub-command is running (speedtest can take a while). */
     var ccBusy by mutableStateOf(false)
-        private set
+        internal set
 
     var ccTestMessage by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Last text sub-panel (proxy / mcp / prompts / env), shown in a card. */
     var ccPanelTitle by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var ccPanelText by mutableStateOf<String?>(null)
-        private set
+        internal set
+
+    /**
+     * Words the bot wants confirmed before a raw cc-switch run: which commands need a tap is
+     * the server guard's decision, so the App only asks when Telegram would ask too.
+     */
+    var ccRawConfirmation by mutableStateOf<String?>(null)
+        internal set
 
     // ---- magpie ----
     var magpie by mutableStateOf<MagpieOverview?>(null)
-    private var magpieRefreshing by mutableStateOf(false)
-    private var magpieRunning by mutableStateOf(false)
+    internal var magpieRefreshing by mutableStateOf(false)
+    internal var magpieRunning by mutableStateOf(false)
     val magpieBusy: Boolean get() = magpieRefreshing || magpieRunning
 
     /** A failed overview read must not render as "not installed" or "not loaded yet". */
     var magpieError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var magpieTitle by mutableStateOf("")
     var magpieOutput by mutableStateOf("")
     /** Words awaiting the user's confirmation (the server refused with 「需要确认」). */
     var magpieConfirmation by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** A listed command waiting for its target and/or confirmation. */
     var magpieCommandConfirmation by mutableStateOf<Pair<MagpieSpec, String?>?>(null)
-        private set
+        internal set
 
     /** Opens the confirmation dialog for a listed command; the screen never writes state directly. */
     fun requestMagpieCommand(command: MagpieSpec, target: String? = null) {
@@ -409,28 +361,28 @@ class AppViewModel(
 
     /** Hermes' MEMORY.md / USER.md and the limits line, loaded when the screen opens. */
     var hermes by mutableStateOf<HermesMemory?>(null)
-        private set
+        internal set
 
     var hermesBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** Last write result, so a truncated-by-budget warning survives the refresh. */
     var hermesMessage by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Why the memory page has no state, distinct from a memory that loaded successfully. */
     var hermesError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var configView by mutableStateOf<ConfigView?>(null)
-        private set
+        internal set
 
     var configBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** A failed .env read must not look like a server with no configuration. */
     var configError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** A rejected .env write stays on the config page, where the edit was started. */
     var configActionError by mutableStateOf<String?>(null)
@@ -439,99 +391,99 @@ class AppViewModel(
     var configDraftRejected by mutableStateOf(false)
 
     var history by mutableStateOf<List<HistoryEntry>>(emptyList())
-        private set
+        internal set
 
     /** Window size the app requests, the equivalent of Telegram's `/history <条数>`. */
     var historyLimit by mutableStateOf(30)
-        private set
+        internal set
 
     /** Records the server still holds, which can exceed what the window shows. */
     var historyTotal by mutableStateOf(0)
-        private set
+        internal set
 
     /** A failed history read keeps the last rows visible and reports the refresh failure. */
     var historyError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** True while the history page is reading its first page, so it can withhold the empty state. */
     var historyBusy by mutableStateOf(false)
-        private set
+        internal set
 
     var reminders by mutableStateOf<List<Reminder>>(emptyList())
-        private set
+        internal set
 
     var schedules by mutableStateOf<List<Schedule>>(emptyList())
-        private set
+        internal set
 
     /** Why an automation page has no rows, when the read itself failed instead of returning []. */
     var remindersError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var schedulesError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** First page read is in flight; the empty state must wait for it. */
     var remindersBusy by mutableStateOf(false)
-        private set
+        internal set
 
     var schedulesBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** A 409 is not a transient read failure: no chat channel can receive this automation. */
     var remindersUnavailable by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var schedulesUnavailable by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var usage by mutableStateOf<Usage?>(null)
-        private set
+        internal set
 
     var trend by mutableStateOf<List<UsageTrendDay>>(emptyList())
-        private set
+        internal set
 
     /** Cross-chat aggregate from `/usage/report`; covers Telegram and the App together. */
     var dailyReport by mutableStateOf<DailyReport?>(null)
-        private set
+        internal set
 
     /** Daily/monthly USD budget limits and alert status from `/budget`. */
     var budgetStatus by mutableStateOf<BudgetStatus?>(null)
-        private set
+        internal set
 
     /** Live interactive high-risk approvals state from `/approvals`. */
     var approvalsView by mutableStateOf<ApprovalsView?>(null)
-        private set
+        internal set
     var approvalsBusy by mutableStateOf(false)
-        private set
+        internal set
     var approvalsError by mutableStateOf<String?>(null)
-        private set
+        internal set
     var approvalsActionError by mutableStateOf<String?>(null)
 
     /** Inbound Webhook trigger definitions from `/hooks`. */
     var webhooksView by mutableStateOf<WebhooksView?>(null)
-        private set
+        internal set
     var webhooksBusy by mutableStateOf(false)
-        private set
+        internal set
     var webhooksError by mutableStateOf<String?>(null)
-        private set
+        internal set
     var webhooksActionError by mutableStateOf<String?>(null)
 
     var status by mutableStateOf<Status?>(null)
-        private set
+        internal set
 
     /** Why the status dashboard has no numbers, kept on the page instead of only in the banner. */
     var statusError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var statusBusy by mutableStateOf(false)
-        private set
+        internal set
 
     var dirInfo by mutableStateOf<DirInfo?>(null)
-        private set
+        internal set
 
     /** Session settings are read from four endpoints; this reports the first failed one. */
     var sessionError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** A rejected directory/timezone/follow write stays on the session page. */
     var sessionActionError by mutableStateOf<String?>(null)
@@ -540,17 +492,17 @@ class AppViewModel(
     var sessionDraftRejected by mutableStateOf(false)
 
     var sessionBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** 历史会话: sessions 新建会话 parked on the server, newest first. */
     var archivedSessions by mutableStateOf<List<ArchivedSession>>(emptyList())
-        private set
+        internal set
 
     var archivedLoading by mutableStateOf(false)
-        private set
+        internal set
 
     var archivedError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     fun clearArchivedError() {
         archivedError = null
@@ -558,11 +510,11 @@ class AppViewModel(
 
     /** The entry a resume or delete is waiting on, so its row can show progress and ignore taps. */
     var archivedBusyId by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** 历史会话 search: titles, engines and models match here; the stored chat text is searched off Main. */
     var archivedQuery by mutableStateOf("")
-        private set
+        internal set
 
     private var archivedTextHits by mutableStateOf<Set<String>>(emptySet())
     private var archivedSearch: Job? = null
@@ -628,24 +580,24 @@ class AppViewModel(
 
     /** Where the working-directory picker is standing; null while it is closed. */
     var dirBrowse by mutableStateOf<DirListing?>(null)
-        private set
+        internal set
 
     var dirBrowseBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** Its own error line: a banner would hide behind the dialog. */
     var dirBrowseError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var timezone by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var queue by mutableStateOf<List<Task>>(emptyList())
-        private set
+        internal set
 
     /** Settled records behind the queue screen; the server prunes old ones, so best effort. */
     var recentTasks by mutableStateOf<List<Task>>(emptyList())
-        private set
+        internal set
 
     /** A failed queue read must not look like an idle queue. */
     var queueError by mutableStateOf<String?>(null)
@@ -654,45 +606,45 @@ class AppViewModel(
     var queueActionError by mutableStateOf<String?>(null)
 
     var diagnostics by mutableStateOf<Diagnostics?>(null)
-        private set
+        internal set
 
     /** Why the last diagnostics load failed, shown inside the ops screen instead of only as a banner. */
     var diagnosticsError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var logTail by mutableStateOf<LogTail?>(null)
-        private set
+        internal set
 
     var logSource by mutableStateOf("bot")
-        private set
+        internal set
 
     var logLines by mutableStateOf(80)
-        private set
+        internal set
 
     var opsBusy by mutableStateOf(false)
-        private set
+        internal set
 
     var serviceStatus by mutableStateOf<ServiceStatus?>(null)
-        private set
+        internal set
 
     /** Why the service card is missing or stale, instead of a silent keep-last-successful read. */
     var serviceStatusError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Why the log panel kept its previous tail instead of showing a fresh read. */
     var logError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var opsResult by mutableStateOf<OpsResult?>(null)
-        private set
+        internal set
 
     /** Managed release state and update channel, loaded alongside diagnostics. */
     var releaseInfo by mutableStateOf<ReleaseInfo?>(null)
-        private set
+        internal set
 
     /** Startup self-check from data/startup-check.json, when the server exposes it. */
     var startupCheck by mutableStateOf<StartupCheck?>(null)
-        private set
+        internal set
 
     /** Installed App version, read from the package manager rather than BuildConfig. */
     private val packageInfo: android.content.pm.PackageInfo? = runCatching {
@@ -711,20 +663,20 @@ class AppViewModel(
 
     /** Latest APK advertised by the bot; null until /android/release answers. */
     var androidRelease by mutableStateOf<AndroidReleaseInfo?>(null)
-        private set
+        internal set
 
     /** "downloading" / "verifying" / "installing" while the App update is in flight. */
     var appUpdateStage by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var appUpdateError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /**
      * The version already announced, stored rather than kept in memory: the check also runs
      * on launch, and an in-memory flag would notify again every time the App is reopened.
      */
-    private var appUpdateNotified: String?
+    internal var appUpdateNotified: String?
         get() = appContext.getSharedPreferences("agent_bot", Context.MODE_PRIVATE)
             .getString("app_update_notified", null)
         set(value) {
@@ -735,27 +687,27 @@ class AppViewModel(
         }
 
     /** A verified APK waiting for the user to grant the installer permission and come back. */
-    private var pendingInstallApk: File? = null
+    internal var pendingInstallApk: File? = null
 
     /** Prevents returning to an unchanged permission page from opening Settings in a loop. */
-    private var installSettingsOpened = false
+    internal var installSettingsOpened = false
 
     /** Label of the running ops action (update/build can take minutes). */
     var opsActionBusy by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Engine id while an install/update/uninstall runs; installs can take minutes. */
     var agentBusy by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var agentResult by mutableStateOf<AgentActionResult?>(null)
-        private set
+        internal set
 
     var aliases by mutableStateOf<List<AliasEntry>>(emptyList())
-        private set
+        internal set
 
     var aliasesError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** A rejected shortcut create/delete stays on the shortcut page. */
     var aliasesActionError by mutableStateOf<String?>(null)
@@ -764,19 +716,19 @@ class AppViewModel(
     var aliasesDraftRejected by mutableStateOf(false)
 
     var accounts by mutableStateOf<List<AccountEntry>>(emptyList())
-        private set
+        internal set
 
     /** Category chips: the server derives them from the entries, so any name is valid. */
     var accountCategories by mutableStateOf<List<AccountCategory>>(emptyList())
-        private set
+        internal set
 
     /** Tag chips, derived the same way; an entry may carry several. */
     var accountTags by mutableStateOf<List<AccountCategory>>(emptyList())
-        private set
+        internal set
 
     /** Null means every category. Written through [filterAccounts]. */
     var accountFilter by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var accountError by mutableStateOf<String?>(null)
 
@@ -784,21 +736,21 @@ class AppViewModel(
     var accountLoadError by mutableStateOf<String?>(null)
 
     var accountBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** Decrypted passwords for the entries the user asked to reveal, keyed by id. */
     var revealedAccounts by mutableStateOf<Map<String, String>>(emptyMap())
-        private set
+        internal set
 
     var accessUsers by mutableStateOf<List<String>>(emptyList())
-        private set
+        internal set
 
     var allowAllUsers by mutableStateOf(false)
-        private set
+        internal set
 
     /** Why the whitelist page is empty, when its read failed instead of returning no users. */
     var accessError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** A rejected add/remove stays on the whitelist page instead of the chat banner. */
     var accessActionError by mutableStateOf<String?>(null)
@@ -807,21 +759,21 @@ class AppViewModel(
     var accessDraftRejected by mutableStateOf(false)
 
     var proxies by mutableStateOf<List<ProxyInfo>>(emptyList())
-        private set
+        internal set
 
     var activeProxyId by mutableStateOf<Int?>(null)
-        private set
+        internal set
 
     /** Why the proxy list is empty, when its read failed instead of returning no proxies. */
     var proxiesError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var proxyBusy by mutableStateOf(false)
-        private set
+        internal set
 
     /** Result of the last proxy connectivity test, shown above the list. */
     var proxyTestMessage by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Add/test/enable/remove failures stay on the proxy page, not the chat banner. */
     var proxyActionError by mutableStateOf<String?>(null)
@@ -830,33 +782,33 @@ class AppViewModel(
     var proxyDraftRejected by mutableStateOf(false)
 
     var toast by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Attachments staged for the next message; cleared on send. */
     var pendingAttachments by mutableStateOf<List<PendingAttachment>>(emptyList())
-        private set
+        internal set
 
     /**
      * Engine for the next message only, matching `POST /task`'s engine override. The session
      * default (and Telegram) stay untouched, so a one-off Codex run cannot strand the chat.
      */
     var oneOffEngine by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Model for the next message only, the companion of the engine pin above. */
     var oneOffModel by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** Switchable models for the pinned engine, loaded when the pin changes. */
     var oneOffChoices by mutableStateOf(ModelChoices())
-        private set
+        internal set
 
     var oneOffChoicesLoading by mutableStateOf(false)
-        private set
+        internal set
 
     /** A failed read for the pinned engine must not look like that engine has no models. */
     var oneOffModelsError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     val oneOffModels: List<ModelEntry> get() = oneOffChoices.models
     val oneOffModelHint: String? get() = oneOffChoices.modelHint
@@ -949,11 +901,11 @@ class AppViewModel(
 
     /** Unsent input, persisted so switching screens or a process restart keeps the text. */
     var draft by mutableStateOf("")
-        private set
+        internal set
 
     /** The reply the next message follows up on; it travels ahead of the text as a quote. */
     var quotedReply by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     fun quoteReply(text: String) {
         quotedReply = text.trim().takeIf { it.isNotEmpty() }
@@ -1006,7 +958,7 @@ class AppViewModel(
     // never unregistered).
     /** Text messages written while the bot was unreachable, oldest first. */
     var outbox by mutableStateOf<List<OutboxEntry>>(emptyList())
-        private set
+        internal set
 
     private var outboxJob: Job? = null
 
@@ -1045,6 +997,7 @@ class AppViewModel(
             startOutbox()
             loadSettings()
             refreshApprovalsQuietly()
+            refreshFreezeQuietly()
             messages.filter { it.taskId != null && (it.status == "queued" || it.status == "running") }
                 .forEach { message -> message.taskId?.let { pollTask(it) } }
             // The release check runs once here and then on a timer: opening the App should be
@@ -1109,7 +1062,7 @@ class AppViewModel(
 
     /** Text shared from another app, handed to the chat input once it is composed. */
     var sharedDraft by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     /** ACTION_SEND from other apps: fill the draft and stage streams, never auto-send. */
     fun acceptShare(context: Context, text: String?, uris: List<Uri>) {
@@ -1151,11 +1104,11 @@ class AppViewModel(
 
     /** Set by the widget / tile / launcher shortcut; the composer consumes it once it is on screen. */
     var composeRequested by mutableStateOf(false)
-        private set
+        internal set
 
     /** Start recording as soon as the composer appears; only an entry the App built can ask for it. */
     var voiceRequested by mutableStateOf(false)
-        private set
+        internal set
 
     fun openEntry(entry: String, trusted: Boolean) {
         when (entry) {
@@ -1245,6 +1198,7 @@ class AppViewModel(
             settings.baseUrl = candidate.baseUrl
             settings.token = candidate.token
             settings.encKey = candidate.encKey.orEmpty()
+            resetBrowserState()
             configured = true
             health = probedHealth
             session = probedSession
@@ -1264,7 +1218,7 @@ class AppViewModel(
         }
     }
 
-    private fun conn(): Connection = settings.connection() ?: throw NotConfiguredException()
+    internal fun conn(): Connection = settings.connection() ?: throw NotConfiguredException()
 
     /**
      * Runs a suspended block, surfacing failures as an in-app error banner.
@@ -1272,7 +1226,7 @@ class AppViewModel(
      * Cancellation is not a failure: leaving the Activity clears the ViewModel scope while a
      * request is mid-flight, and catching that as an error would report a healthy call as broken.
      */
-    private fun guarded(
+    internal fun guarded(
         label: String,
         onError: ((Throwable) -> Unit)? = null,
         block: suspend () -> Unit,
@@ -1395,12 +1349,13 @@ class AppViewModel(
                 refreshLogsQuietly()
             }
             Screen.Settings -> refreshAndroidReleaseQuietly()
+            Screen.Browser -> ensureBrowserAttached()
             else -> Unit
         }
     }
 
     /** A background read that still owns its page's error state, so stale rows are labelled. */
-    private fun quietly(
+    internal fun quietly(
         failure: (String?) -> Unit,
         block: suspend () -> Unit,
     ) = viewModelScope.launch {
@@ -1417,11 +1372,12 @@ class AppViewModel(
         health = api.health(conn())
         session = api.session(conn())
         serverInfo = runCatching { api.info(conn()) }.getOrNull()
+        refreshFreezeQuietly()
         connectionError = null
     }
 
     /** Like [guarded] but for background refreshes where a banner would only be noise. */
-    private fun silent(block: suspend () -> Unit) = viewModelScope.launch {
+    internal fun silent(block: suspend () -> Unit) = viewModelScope.launch {
         try {
             block()
         } catch (err: CancellationException) {
@@ -1451,7 +1407,7 @@ class AppViewModel(
     var modelTestResult by mutableStateOf<ModelTestResult?>(null)
 
     var modelTesting by mutableStateOf(false)
-        private set
+        internal set
 
     /** Clears a previous rejection so a reopened dialog starts clean. */
     fun resetModelDraft() {
@@ -1512,11 +1468,11 @@ class AppViewModel(
 
     /** Which engine the model screen is editing; "opencode" keeps the original registry view. */
     var agentModelEngine by mutableStateOf("opencode")
-        private set
+        internal set
 
     /** Relay configured for [agentModelEngine], nil when the engine talks to its vendor. */
     var agentProvider by mutableStateOf<AgentProviderConfig?>(null)
-        private set
+        internal set
 
     fun clearLoadedAgentProvider() {
         agentProvider = null
@@ -1557,7 +1513,7 @@ class AppViewModel(
 
     /** Hand-added ids for [agentModelEngine]; empty for OpenCode, which uses its own registry. */
     var agentCustomModels by mutableStateOf<List<AgentCustomModel>>(emptyList())
-        private set
+        internal set
 
     var agentModelError by mutableStateOf<String?>(null)
 
@@ -1648,13 +1604,13 @@ class AppViewModel(
 
     /** Saved OpenCode service address, and what the running server actually dials. */
     var opencodeUrl by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     var opencodeUrlEffective by mutableStateOf("")
-        private set
+        internal set
 
     var notifyChatOnAppTask by mutableStateOf(false)
-        private set
+        internal set
 
     /** Reads the settings the ops card displays; failures are silent, the card falls back. */
     fun loadSettings() {
@@ -1757,1082 +1713,6 @@ class AppViewModel(
         }
     }
 
-    fun refreshCustomModels() {
-        if (customModelsBusy) return
-        customModelsBusy = true
-        guarded(
-            "加载自定义模型",
-            onError = { customModelsError = "无法加载自定义模型：${it.message}" },
-        ) {
-            customModelsError = null
-            try {
-                val result = api.customModels(conn())
-                customModels = result.models
-                agentBindings = result.agents
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                customModelsError = "无法加载自定义模型：${err.message}"
-            }
-            customModelsBusy = false
-        }
-    }
-
-    /** Input format matches `/cc model add 简称 provider/modelID [显示名]`. */
-    /** Structured form: provider block is created when baseURL is given. */
-    fun addCustomModelFull(
-        key: String,
-        providerID: String,
-        modelID: String,
-        label: String,
-        baseURL: String,
-        apiKey: String,
-        onDone: (Boolean) -> Unit = {},
-    ) {
-        guarded(
-            "添加模型",
-            onError = {
-                modelActionError = it.message
-                modelDraftRejected = true
-                onDone(false)
-            },
-        ) {
-            api.addCustomModel(
-                conn(),
-                key.trim().ifBlank { modelID.substringAfterLast('/').lowercase() },
-                providerID.trim(),
-                modelID.trim(),
-                label.trim().ifBlank { null },
-                baseURL = baseURL.trim().ifBlank { null },
-                apiKey = apiKey.trim().ifBlank { null },
-            )
-            modelDraftRejected = false
-            refreshCustomModels()
-            val liveOpenCode = session?.engine
-            toast = if (liveOpenCode != null && liveOpenCode != "opencode") {
-                "已添加模型 $key（当前会话在 $liveOpenCode，切回 OpenCode 后才能选用）"
-            } else {
-                "已添加模型 $key"
-            }
-            onDone(true)
-        }
-    }
-
-    fun addCustomModel(input: String): Boolean {
-        val tokens = input.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        if (tokens.size < 2) {
-            modelActionError = "用法：简称 provider/modelID [显示名] [--attachment] [--context N] [--output N]"
-            modelDraftRejected = true
-            return false
-        }
-        val key = tokens[0]
-        val slash = tokens[1].indexOf('/')
-        if (slash <= 0 || slash == tokens[1].length - 1) {
-            modelActionError = "第二项必须是 provider/modelID，例如 custom/my-model-id"
-            modelDraftRejected = true
-            return false
-        }
-        val providerID = tokens[1].substring(0, slash)
-        val modelID = tokens[1].substring(slash + 1)
-        // Telegram's `/cc model add` flags, spelled the same way here so one line works in either client
-        var attachment: Boolean? = null
-        var contextWindow: Int? = null
-        var outputLimit: Int? = null
-        val labelParts = mutableListOf<String>()
-        var index = 2
-        while (index < tokens.size) {
-            val token = tokens[index]
-            val equals = token.indexOf('=')
-            val name = if (equals > 0) token.substring(0, equals) else token
-            val inline = if (equals > 0) token.substring(equals + 1) else null
-            when (name) {
-                "--attachment", "--vision", "-a" -> {
-                    attachment = true
-                    index += 1
-                }
-
-                "--context", "--ctx" -> {
-                    val raw = inline ?: tokens.getOrNull(index + 1)
-                    contextWindow = positiveLimit(name, raw) ?: return false
-                    index += if (inline == null) 2 else 1
-                }
-
-                "--output", "--max-output" -> {
-                    val raw = inline ?: tokens.getOrNull(index + 1)
-                    outputLimit = positiveLimit(name, raw) ?: return false
-                    index += if (inline == null) 2 else 1
-                }
-
-                else -> {
-                    if (token.startsWith("-")) {
-                        modelActionError = "未知参数：$token"
-                        modelDraftRejected = true
-                        return false
-                    }
-                    labelParts.add(token)
-                    index += 1
-                }
-            }
-        }
-        val label = labelParts.joinToString(" ").ifBlank { null }
-        viewModelScope.launch {
-            modelBusy = true
-            try {
-                val result = api.addCustomModel(conn(), key, providerID, modelID, label, attachment, contextWindow, outputLimit)
-                modelActionError = null
-                modelDraftRejected = false
-                toast = result.message ?: "已添加模型"
-                refreshCustomModels()
-                refreshModels()
-            } catch (err: Exception) {
-                modelActionError = "添加模型失败：${err.message}"
-                modelDraftRejected = false
-            } finally {
-                modelBusy = false
-            }
-        }
-        return true
-    }
-
-    /** `--context 200000` and `--output 64000` take a positive integer, or the dialog says so. */
-    private fun positiveLimit(flag: String, raw: String?): Int? {
-        val value = raw?.toIntOrNull()
-        if (value == null || value <= 0) {
-            modelActionError = "$flag 需要一个正整数，例如 $flag 200000。"
-            modelDraftRejected = true
-            return null
-        }
-        return value
-    }
-
-    /** Mirrors `/cc model assign`: bind an agent (or `self`) to a model shorthand. */
-    fun assignAgentModel(agent: String, model: String) {
-        if (modelBusy) return
-        viewModelScope.launch {
-            modelBusy = true
-            try {
-                val result = api.assignAgent(conn(), agent, model)
-                modelActionError = null
-                modelDraftRejected = false
-                toast = result.sessionMessage?.let { "${result.message} $it" } ?: result.message
-                refreshCustomModels()
-                refreshSession()
-            } catch (err: Exception) {
-                modelActionError = "绑定 Agent 模型失败：${err.message}"
-                modelDraftRejected = false
-            } finally {
-                modelBusy = false
-            }
-        }
-    }
-
-    fun removeCustomModel(key: String, force: Boolean = false) {
-        viewModelScope.launch {
-            modelBusy = true
-            try {
-                toast = api.removeCustomModel(conn(), key, force)
-                modelActionError = null
-                modelDraftRejected = false
-                modelDeleteBlocked = null
-                modelDeleteBlockedKey = null
-                refreshCustomModels()
-                refreshModels()
-                refreshSession()
-            } catch (err: ApiException) {
-                if (err.code == 409 && !force) {
-                    modelDeleteBlocked = err.message
-                    modelDeleteBlockedKey = key
-                } else {
-                    modelActionError = "删除模型失败：${err.message}"
-                }
-            } catch (err: Exception) {
-                modelActionError = "删除模型失败：${err.message}"
-            } finally {
-                modelBusy = false
-            }
-        }
-    }
-
-    fun clearModelDeleteBlocked() {
-        modelDeleteBlocked = null
-        modelDeleteBlockedKey = null
-    }
-
-    // ---- cc-switch console ----
-
-    /** Reloads the console's server-driven tables, so views and actions never drift apart. */
-    private suspend fun reloadCcTables() {
-        ccCatalogReady = false
-        ccCatalogError = null
-        try {
-            // Publish the three responses together: a `/cc` word is resolved only after the
-            // catalog that names it is complete, never against a half-replaced list.
-            val status = api.ccStatus(conn())
-            val commands = if (status.available) api.ccExecCommands(conn()) else emptyList()
-            val views = if (status.available) api.ccViews(conn()) else emptyList()
-            ccStatus = status
-            ccCommands = commands
-            ccViews = views
-        } catch (err: CancellationException) {
-            throw err
-        } catch (err: Exception) {
-            ccCatalogError = err.message ?: "读取失败"
-            throw err
-        } finally {
-            // A failed read must release a typed request too, so CcScreen can report it instead
-            // of leaving the console waiting forever for a refresh that may never be tapped.
-            ccCatalogReady = true
-        }
-    }
-
-    fun refreshCc() {
-        // Navigation reaches this synchronously, before CcScreen can resolve a pending `/cc`.
-        ccCatalogReady = false
-        ccCatalogError = null
-        guarded("加载 cc-switch") {
-            reloadCcTables()
-        }
-    }
-
-    private fun refreshCcQuietly() {
-        if (ccBusy) return
-        ccCatalogReady = false
-        quietly({ ccCatalogError = "无法读取 cc-switch：$it" }) {
-            reloadCcTables()
-        }
-    }
-
-    /** Loads cc-switch's templates and API formats before the provider form opens. */
-    fun ccProviderFormMeta() {
-        if (ccBusy) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                ccProviderMeta = api.ccProviderMeta(conn())
-            } catch (err: Exception) {
-                toast = "读取 Provider 模板失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** `/cc provider add …`: the typed twin of the Telegram command. */
-    fun ccAddProvider(draft: CcProviderDraft) {
-        if (ccBusy) return
-        val name = draft.name.trim()
-        if (name.isEmpty()) {
-            toast = "请填写 Provider 名称"
-            return
-        }
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val optional = { value: String? -> value?.trim()?.takeIf { it.isNotEmpty() } }
-                val result = api.ccAddProvider(
-                    conn(),
-                    draft.copy(
-                        name = name,
-                        id = optional(draft.id),
-                        baseUrl = optional(draft.baseUrl),
-                        apiKey = optional(draft.apiKey),
-                        model = optional(draft.model),
-                        config = optional(draft.config),
-                    ),
-                )
-                toast = result.message.ifBlank { if (result.ok) "已创建 Provider「$name」" else "创建 Provider 失败" }
-                ccPanelTitle = "新建 Provider · $name"
-                ccPanelText = result.text
-                // A new provider changes the list and the danger zone in one go
-                refreshCcAfterMutation()
-            } catch (err: Exception) {
-                // The console cannot see the chat banner, so the failure has to be a toast
-                toast = "创建 Provider 失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    fun ccUse(id: String) {
-        if (ccBusy) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccUse(conn(), id)
-                toast = result.message.ifBlank { "已切换 Provider" }
-                ccTestMessage = null
-                refreshCcAfterMutation()
-            } catch (err: Exception) {
-                toast = "切换 Provider 失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** Tests the given provider, or the current one when [id] is null (same as `/cc test`). */
-    fun ccTest(id: String? = null) {
-        if (ccBusy) return
-        viewModelScope.launch {
-            ccBusy = true
-            ccTestMessage = "测速中…"
-            try {
-                val result = api.ccTest(conn(), id)
-                ccTestMessage = if (result.ok) {
-                    buildString {
-                        append(result.id)
-                        result.latencyMs?.let { append(" · ").append(it).append("ms") }
-                        result.status?.takeIf { it.isNotBlank() }?.let { append(" · ").append(it) }
-                    }
-                } else {
-                    "${result.id} 测速失败：${result.text.take(300)}"
-                }
-            } catch (err: Exception) {
-                ccTestMessage = "测速失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** Loads one of the console's dedicated text panels (proxy, MCP, prompts, env). */
-    fun ccShowPanel(kind: String) {
-        if (ccBusy) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val (title, text) = when (kind) {
-                    "proxy" -> "cc-switch 代理" to api.ccProxy(conn())
-                    "mcp" -> "MCP 列表" to api.ccMcp(conn())
-                    "prompts" -> "提示词" to api.ccPrompts(conn())
-                    "env-tools" -> "环境工具" to api.ccEnv(conn(), "tools").text
-                    else -> "环境检查" to api.ccEnv(conn(), "check").text
-                }
-                ccPanelTitle = title
-                ccPanelText = text
-            } catch (err: Exception) {
-                toast = "加载 $kind 失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** Opens one of the server-listed read-only views; [target] is needed by some of them. */
-    fun ccShowView(view: CcViewSpec, target: String? = null) {
-        if (ccBusy) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                ccPanelTitle = "🔍 ${view.label}"
-                ccPanelText = api.ccView(conn(), view.name, target)
-            } catch (err: Exception) {
-                toast = "加载 ${view.label} 失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    fun ccSyncMcp() {
-        if (ccBusy) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccSyncMcp(conn())
-                toast = result.message.ifBlank { "MCP 已同步" }
-                ccPanelTitle = "MCP 列表"
-                ccPanelText = api.ccMcp(conn())
-            } catch (err: Exception) {
-                toast = "同步 MCP 失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    fun ccActivatePrompt(id: String) {
-        if (ccBusy) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccActivatePrompt(conn(), id)
-                toast = result.message.ifBlank { "提示词已启用" }
-                ccPanelTitle = "提示词"
-                ccPanelText = api.ccPrompts(conn())
-            } catch (err: Exception) {
-                toast = "启用提示词失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    fun ccDeactivatePrompt() {
-        if (ccBusy) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccDeactivatePrompt(conn())
-                toast = result.message.ifBlank { "提示词已停用" }
-                ccPanelTitle = "提示词"
-                ccPanelText = api.ccPrompts(conn())
-            } catch (err: Exception) {
-                toast = "停用提示词失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** `/cc stream <id>`: confirms the provider really streams instead of only answering. */
-    fun ccStream(id: String) {
-        if (ccBusy || id.isBlank()) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccStream(conn(), id)
-                ccPanelTitle = "流式检查 · $id"
-                ccPanelText = result.text
-            } catch (err: Exception) {
-                toast = "流式检查失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** `/cc models <id>`: the model list the provider itself reports. */
-    fun ccProviderModels(id: String) {
-        if (ccBusy || id.isBlank()) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccProviderModels(conn(), id)
-                ccPanelTitle = "可用模型 · $id"
-                ccPanelText = result.text
-            } catch (err: Exception) {
-                toast = "拉取模型列表失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** `/cc mcp import <json>`: paste an mcpServers block, then the list refreshes. */
-    fun ccImportMcp(raw: String) {
-        if (ccBusy) return
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) {
-            toast = "请粘贴 MCP 配置 JSON"
-            return
-        }
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccImportMcp(conn(), trimmed)
-                toast = result.message.ifBlank { "已提交 MCP 导入" }
-                ccPanelTitle = "MCP 列表"
-                ccPanelText = api.ccMcp(conn())
-            } catch (err: Exception) {
-                toast = "导入 MCP 失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** `/cc prompt new <name>`: create a prompt file, then the list refreshes. */
-    fun ccCreatePrompt(name: String, content: String) {
-        if (ccBusy) return
-        val promptName = name.trim()
-        if (promptName.isEmpty() || content.isBlank()) {
-            toast = "请填写名称与提示词内容"
-            return
-        }
-        if (promptName.any { it.isWhitespace() }) {
-            toast = "提示词名称不能包含空格"
-            return
-        }
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccCreatePrompt(conn(), promptName, content)
-                toast = result.message.ifBlank { "已创建提示词 $promptName" }
-                ccPanelTitle = "提示词"
-                ccPanelText = api.ccPrompts(conn())
-            } catch (err: Exception) {
-                toast = "创建提示词失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** `/cc sessions search <关键词>`; the read-only listing stays on the 会话 view. */
-    fun ccSessionsSearch(query: String) {
-        if (ccBusy) return
-        val trimmed = query.trim()
-        if (trimmed.isEmpty()) {
-            toast = "请输入搜索关键词"
-            return
-        }
-        if (trimmed.startsWith("-")) {
-            toast = "关键词不能以 - 开头"
-            return
-        }
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccSessionsSearch(conn(), trimmed)
-                ccPanelTitle = "🔍 会话搜索 · $trimmed"
-                ccPanelText = result.text
-            } catch (err: Exception) {
-                toast = "搜索会话失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** `/cc deeplink <ccswitch://…>` after the app-side confirmation. */
-    fun ccDeeplink(url: String) {
-        if (ccBusy) return
-        val trimmed = url.trim()
-        if (!trimmed.startsWith("ccswitch://v1/import?")) {
-            toast = "只接受 ccswitch://v1/import?... 形式的链接"
-            return
-        }
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccDeeplink(conn(), trimmed)
-                toast = result.message.ifBlank { if (result.ok) "已导入 Deep Link" else "Deep Link 导入失败" }
-                ccPanelTitle = "Deep Link 导入"
-                ccPanelText = result.text
-                // A link can add providers, so the console should show the new state at once
-                refreshCcAfterMutation()
-            } catch (err: Exception) {
-                toast = "Deep Link 导入失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /** `/cc quota <id>`: usage read-out only, never the credit-burning reset. */
-    fun ccQuota(id: String) {
-        if (ccBusy || id.isBlank()) return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccQuota(conn(), id)
-                ccPanelTitle = "配额 · $id"
-                ccPanelText = result.text
-            } catch (err: Exception) {
-                toast = "读取配额失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    /**
-     * Words the bot wants confirmed before a raw cc-switch run: which commands need a tap is
-     * the server guard's decision, so the App only asks when Telegram would ask too.
-     */
-    var ccRawConfirmation by mutableStateOf<String?>(null)
-        private set
-
-    /**
-     * Telegram's `/cc run <argv>` for any command its guard accepts: the App types the same
-     * words. A refusal that asks for confirmation opens the dialog instead of failing, and
-     * confirming re-sends the identical argv with `confirm`.
-     */
-    fun runCcRaw(words: String, confirm: Boolean) {
-        if (ccBusy) return
-        val argv = ccRawArgv(words)
-        if (argv.isEmpty()) {
-            toast = "没有要执行的 cc-switch 参数"
-            return
-        }
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccRun(conn(), argv, confirm)
-                val shown = result.command.ifBlank { argv.joinToString(" ") }
-                toast = result.message.ifBlank { if (result.ok) "已完成：$shown" else "执行失败：$shown" }
-                ccPanelTitle = "⌨️ $shown"
-                ccPanelText = result.text
-                ccRawConfirmation = null
-                // Provider commands change what the console lists, so its header refreshes
-                if (argv.first() == "provider" || argv.first() == "use") refreshCcAfterMutation()
-            } catch (err: ApiException) {
-                if (!confirm && err.code == 400 && err.message.orEmpty().contains("需要确认")) {
-                    ccRawConfirmation = words
-                } else {
-                    toast = "cc-switch 执行失败：${err.message}"
-                }
-            } catch (err: Exception) {
-                toast = "cc-switch 执行失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    fun confirmCcRaw() {
-        val words = ccRawConfirmation ?: return
-        ccRawConfirmation = null
-        runCcRaw(words, true)
-    }
-
-    fun dismissCcRaw() {
-        ccRawConfirmation = null
-    }
-
-    /** Runs one allowlisted mutating command; the server re-checks the confirm flag. */
-    fun runCcExec(name: String, arg: String?, confirm: Boolean) {
-        if (ccBusy) return
-        val command = ccCommands.find { it.name == name } ?: return
-        viewModelScope.launch {
-            ccBusy = true
-            try {
-                val result = api.ccExec(conn(), name, arg, confirm)
-                toast = result.message.ifBlank { if (result.ok) "已完成：${command.label}" else "执行失败：${command.label}" }
-                ccPanelTitle = "🛠 ${command.label}"
-                ccPanelText = result.text
-                if (name.startsWith("provider-")) refreshCcAfterMutation()
-            } catch (err: Exception) {
-                // Same page rule as above: cc failures must not be filed under the chat
-                toast = "${command.label} 失败：${err.message}"
-            } finally {
-                ccBusy = false
-            }
-        }
-    }
-
-    fun clearCcPanel() {
-        ccPanelTitle = null
-        ccPanelText = null
-        ccTestMessage = null
-    }
-
-    /** Closes the speed-test sheet without touching the output panel behind it. */
-    fun clearCcTestMessage() {
-        ccTestMessage = null
-    }
-
-    /** A provider write already succeeded; a failed list re-read must not turn it into a failure. */
-    private suspend fun refreshCcAfterMutation() {
-        try {
-            reloadCcTables()
-        } catch (err: CancellationException) {
-            throw err
-        } catch (_: Exception) {
-            showToast("操作已完成，但列表刷新失败；请点右上角刷新")
-        }
-    }
-
-    // ---- magpie ----
-
-    fun refreshMagpie() {
-        if (magpieRefreshing) return
-        magpieRefreshing = true
-        magpieError = null
-        guarded("加载 magpie", onError = { magpieError = "无法加载 magpie 状态：${it.message}" }) {
-            try {
-                reloadMagpie()
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                magpieError = if (err is NotConfiguredException) err.message else "无法加载 magpie 状态：${err.message}"
-                throw err
-            } finally {
-                magpieRefreshing = false
-            }
-        }
-    }
-
-    private fun refreshMagpieQuietly() {
-        if (magpieRefreshing) return
-        magpieRefreshing = true
-        viewModelScope.launch {
-            try {
-                reloadMagpie()
-                magpieError = null
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                magpieError = if (err is NotConfiguredException) err.message else "无法加载 magpie 状态：${err.message}"
-            } finally {
-                magpieRefreshing = false
-            }
-        }
-    }
-
-    private suspend fun reloadMagpie() {
-        magpie = api.magpieOverview(conn())
-    }
-
-    /** Runs one read-only view; the server owns the argv, so only a listed name is accepted. */
-    fun showMagpieView(name: String, target: String? = null) {
-        if (magpieRunning) return
-        viewModelScope.launch {
-            magpieRunning = true
-            magpieError = null
-            try {
-                val result = api.magpieView(conn(), name, target)
-                magpieTitle = result.label.ifBlank { name }
-                magpieOutput = result.text.ifBlank { "（无输出）" }
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                magpieError = "读取 magpie 视图失败：${err.message}"
-                magpieTitle = "magpie 错误"
-                magpieOutput = err.message ?: "读取失败"
-            } finally {
-                magpieRunning = false
-            }
-        }
-    }
-
-    /** Adds a magpie provider through the dedicated secret-safe route (exact-value masking). */
-    fun addMagpieProvider(preset: String, apiKey: String) {
-        if (magpieRunning) return
-        val safePreset = preset.trim()
-        val safeKey = apiKey.trim()
-        if (safePreset.isEmpty() || safeKey.isEmpty()) {
-            toast = "请填写预设名称与 API Key"
-            return
-        }
-        viewModelScope.launch {
-            magpieRunning = true
-            magpieError = null
-            try {
-                val result = api.magpieAddProvider(conn(), safePreset, safeKey)
-                magpieTitle = "添加 Provider · $safePreset"
-                magpieOutput = result.text.ifBlank { "已添加 Provider $safePreset" }
-                toast = "已添加 Provider $safePreset"
-                try {
-                    reloadMagpie()
-                } catch (err: CancellationException) {
-                    throw err
-                } catch (_: Exception) {
-                }
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                magpieError = "添加 Provider 失败：${err.message}"
-            } finally {
-                magpieRunning = false
-            }
-        }
-    }
-
-    /**
-     * Telegram's `/magpie <cmd>` and `/magpie run <argv>`. Routes `provider add`,
-     * `agent <agent> <model>`, and `group add` to their dedicated server endpoints so
-     * secrets never touch raw passthrough and Telegram shorthand syntax works identically.
-     */
-    fun runMagpie(words: String, confirm: Boolean = false) {
-        if (magpieRunning) return
-        val rawTokens = tokenizeShellWords(words)
-        if (rawTokens.isEmpty()) {
-            toast = "没有要执行的 magpie 参数"
-            return
-        }
-        val first = rawTokens[0].lowercase()
-        // Telegram-style `/magpie status|panel` refreshes the overview instead of failing in CLI.
-        if (rawTokens.size == 1 && (first == "status" || first == "panel")) {
-            refreshMagpie()
-            return
-        }
-        if (rawTokens.size == 1 && first == "help") {
-            magpieTitle = "magpie 帮助"
-            magpieOutput = "常用参数：providers、presets、agents、ls、models [agent]、groups、quota、usage [today|7d|30d|all]、claude deepseek/deepseek-chat、sync"
-            return
-        }
-        // Strip Telegram's optional leading `run` verb.
-        val tokens = if (first == "run") rawTokens.drop(1) else rawTokens
-        if (tokens.isEmpty()) {
-            toast = "用法：输入要传给 magpie 的参数，例如 providers"
-            return
-        }
-        viewModelScope.launch {
-            magpieRunning = true
-            magpieError = null
-            try {
-                val cmd = tokens[0].lowercase()
-                val sub = tokens.getOrNull(1)?.lowercase()
-                val (title, result, mutating) = when {
-                    cmd == "provider" && sub == "add" && tokens.size >= 4 -> {
-                        val preset = tokens[2]
-                        val key = tokens.drop(3).joinToString(" ")
-                        Triple("provider add $preset", api.magpieAddProvider(conn(), preset, key), true)
-                    }
-                    cmd == "agent" && tokens.size >= 3 -> {
-                        val agent = tokens[1]
-                        val model = tokens.drop(2).joinToString(" ")
-                        Triple("$agent $model", api.magpieSetAgent(conn(), agent, model), true)
-                    }
-                    cmd == "agent" && tokens.size == 2 -> {
-                        val agent = tokens[1]
-                        Triple(agent, api.magpieRun(conn(), listOf(agent), confirm), false)
-                    }
-                    cmd == "group" && sub == "add" && tokens.size >= 4 -> {
-                        val name = tokens[2]
-                        val pairs = tokens.drop(3)
-                        Triple("group add $name", api.magpieAddGroup(conn(), name, pairs), true)
-                    }
-                    else -> {
-                        Triple(
-                            tokens.take(3).joinToString(" "),
-                            api.magpieRun(conn(), tokens, confirm),
-                            cmd == "provider" || cmd == "group" || cmd == "sync",
-                        )
-                    }
-                }
-                magpieTitle = title
-                magpieOutput = result.text.ifBlank { "（无输出）" }
-                magpieConfirmation = null
-                // The command already succeeded; a refresh hiccup must not turn it into a failure.
-                if (mutating) {
-                    try {
-                        reloadMagpie()
-                    } catch (err: CancellationException) {
-                        throw err
-                    } catch (_: Exception) {
-                    }
-                }
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: ApiException) {
-                if (!confirm && err.code == 400 && err.message.orEmpty().contains("需要确认")) {
-                    magpieConfirmation = words
-                } else {
-                    magpieError = "magpie 执行失败：${err.message}"
-                }
-            } catch (err: Exception) {
-                magpieError = "magpie 执行失败：${err.message}"
-            } finally {
-                magpieRunning = false
-            }
-        }
-    }
-
-    fun confirmMagpieRun() {
-        val words = magpieConfirmation ?: return
-        magpieConfirmation = null
-        runMagpie(words, true)
-    }
-
-    fun dismissMagpieRun() {
-        magpieConfirmation = null
-    }
-
-    /**
-     * Runs one command from the server's own catalog. A command that needs a target is never
-     * sent without one, and a destructive one is sent only after the confirmation dialog.
-     */
-    fun runMagpieCommand(name: String, target: String? = null, confirm: Boolean = false) {
-        if (magpieRunning) return
-        val spec = magpie?.commands?.find { it.name == name } ?: return
-        val value = target?.trim()?.takeIf { it.isNotEmpty() }
-        if (spec.needsTarget && value == null) {
-            toast = "请填写${spec.targetLabel}"
-            return
-        }
-        viewModelScope.launch {
-            magpieRunning = true
-            magpieError = null
-            try {
-                val result = api.magpieExec(conn(), name, value, confirm)
-                magpieTitle = result.label.ifBlank { spec.label }
-                magpieOutput = result.text.ifBlank { "（无输出）" }
-                magpieCommandConfirmation = null
-                refreshMagpieAfterCommand(name)
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: ApiException) {
-                if (!confirm && err.code == 400 && err.message.orEmpty().contains("需要确认")) {
-                    magpieCommandConfirmation = spec to value
-                } else {
-                    magpieError = "magpie 执行失败：${err.message}"
-                }
-            } catch (err: Exception) {
-                magpieError = "magpie 执行失败：${err.message}"
-            } finally {
-                magpieRunning = false
-            }
-        }
-    }
-
-    fun confirmMagpieCommand() {
-        val (spec, target) = magpieCommandConfirmation ?: return
-        magpieCommandConfirmation = null
-        runMagpieCommand(spec.name, target, true)
-    }
-
-    fun dismissMagpieCommand() {
-        magpieCommandConfirmation = null
-    }
-
-    /** A write can change the gateway header, so reload it without hiding a successful command. */
-    private suspend fun refreshMagpieAfterCommand(name: String) {
-        val mutating = setOf("sync", "update", "daemon-start", "daemon-stop", "daemon-restart", "provider-rm", "group-rm")
-        if (name !in mutating) return
-        try {
-            reloadMagpie()
-        } catch (err: CancellationException) {
-            throw err
-        } catch (_: Exception) {
-        }
-    }
-
-    fun clearMagpieOutput() {
-        magpieTitle = ""
-        magpieOutput = ""
-    }
-
-    // ---- Hermes memory ----
-
-    fun refreshHermes() {
-        if (hermesBusy) return
-        hermesBusy = true
-        hermesError = null
-        viewModelScope.launch {
-            try {
-                hermes = api.hermes(conn())
-                hermesError = null
-                connectionError = null
-            } catch (err: Exception) {
-                hermesError = if (err is NotConfiguredException) err.message else "无法加载 Hermes 记忆：${err.message}"
-            } finally {
-                hermesBusy = false
-            }
-        }
-    }
-
-    /** `set` and `clear` replace the whole file, so the screen confirms before either posts. */
-    fun saveHermes(kind: String, content: String) = hermesWrite(kind, "set", content)
-
-    fun clearHermes(kind: String) = hermesWrite(kind, "clear", null)
-
-    fun setHermesEnabled(kind: String, enabled: Boolean) =
-        hermesWrite(kind, if (enabled) "enable" else "disable", null)
-
-    private fun hermesWrite(kind: String, action: String, content: String?) {
-        if (hermesBusy) return
-        hermesBusy = true
-        hermesError = null
-        hermesMessage = null
-        viewModelScope.launch {
-            try {
-                val result = api.hermesAction(conn(), kind, action, content, confirm = action == "set" || action == "clear")
-                // The server reports what the file holds now, so the editor shows stored text.
-                // When that refresh itself failed the state fields are absent: keeping the last
-                // read beats painting an empty editor over text the user might then save back.
-                if (result.refreshed) {
-                    hermes = HermesMemory(
-                        limits = result.limits,
-                        memory = result.memory,
-                        user = result.user,
-                        memoryEnabled = result.memoryEnabled,
-                        userEnabled = result.userEnabled,
-                    )
-                }
-                hermesMessage = result.message
-            } catch (err: Exception) {
-                hermesError = if (err is NotConfiguredException) err.message else "Hermes 记忆操作失败：${err.message}"
-            } finally {
-                hermesBusy = false
-            }
-        }
-    }
-
-    // ---- env config ----
-
-    fun refreshConfig() {
-        guarded("加载配置", onError = { configError = "无法加载配置：${it.message}" }) {
-            configError = null
-            configView = api.config(conn())
-        }
-    }
-
-    private fun refreshConfigQuietly() = quietly({ configError = "无法加载配置：$it" }) {
-        configView = api.config(conn())
-        configError = null
-    }
-
-    /** Returns false when the draft itself is malformed, so its prompt can stay open. */
-    fun addConfig(input: String, onResult: (Boolean) -> Unit = {}): Boolean {
-        val trimmed = input.trim()
-        val space = trimmed.indexOfFirst { it.isWhitespace() }
-        if (space <= 0) {
-            configActionError = "用法：KEY 值，例如 LOG_LEVEL debug"
-            configDraftRejected = true
-            onResult(false)
-            return false
-        }
-        return setConfig(trimmed.substring(0, space), trimmed.substring(space + 1).trim(), onResult)
-    }
-
-    /**
-     * The server validates asynchronously, so a prompt closes only from [onResult]'s success.
-     * Its draft stays in the dialog while a 400 is showing, exactly like ModelsScreen.
-     */
-    fun setConfig(key: String, value: String, onResult: (Boolean) -> Unit = {}): Boolean {
-        if (configBusy) {
-            onResult(false)
-            return false
-        }
-        configActionError = null
-        configDraftRejected = false
-        viewModelScope.launch {
-            configBusy = true
-            try {
-                val result = api.setConfig(conn(), key, value)
-                configView = result.config
-                toast = result.message.ifBlank { "已更新 $key" }
-                if (key.uppercase() == "REMINDER_TIMEZONE") refreshTimezone()
-                onResult(true)
-            } catch (err: Exception) {
-                configActionError = "更新配置失败：${err.message}"
-                configDraftRejected = true
-                if (screen == Screen.Chat) connectionError = configActionError
-                onResult(false)
-            } finally {
-                configBusy = false
-            }
-        }
-        return true
-    }
-
-    fun unsetConfig(key: String, onResult: (Boolean) -> Unit = {}) {
-        if (configBusy) {
-            onResult(false)
-            return
-        }
-        configActionError = null
-        viewModelScope.launch {
-            configBusy = true
-            try {
-                val result = api.unsetConfig(conn(), key)
-                configView = result.config
-                toast = result.message.ifBlank { "已删除 $key" }
-                onResult(true)
-            } catch (err: Exception) {
-                configActionError = "删除配置失败：${err.message}"
-                if (screen == Screen.Chat) connectionError = configActionError
-                onResult(false)
-            } finally {
-                configBusy = false
-            }
-        }
-    }
-
     fun refreshModels(force: Boolean = false) {
         if (modelsLoading) return
         modelsLoading = true
@@ -2906,7 +1786,7 @@ class AppViewModel(
      * owns; the ViewModel has no Android intent business.
      */
     var exportRequested by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     fun requestExport(format: String) {
         exportRequested = format
@@ -2923,7 +1803,7 @@ class AppViewModel(
      * typed word can never run it without a tap, exactly like Telegram's confirm card.
      */
     var opsConfirmRequested by mutableStateOf<Pair<String, String>?>(null)
-        private set
+        internal set
 
     fun requestOpsConfirm(path: String, label: String) {
         opsConfirmRequested = path to label
@@ -2940,7 +1820,7 @@ class AppViewModel(
      * Telegram sends a confirm card for these too, and the server re-checks every guard.
      */
     var agentConfirmRequested by mutableStateOf<Pair<String, String>?>(null)
-        private set
+        internal set
 
     fun requestAgentConfirm(engine: String, action: String) {
         agentConfirmRequested = engine to action
@@ -2957,7 +1837,7 @@ class AppViewModel(
      * one still goes through that page's confirmation dialog rather than running on text.
      */
     var ccRunRequested by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     fun requestCcWords(arg: String) {
         ccRunRequested = arg
@@ -2974,265 +1854,6 @@ class AppViewModel(
             history = emptyList()
             historyTotal = 0
             toast = if (cleared > 0) "已清空 $cleared 条历史" else "没有可清空的历史"
-        }
-    }
-
-    fun refreshReminders() {
-        if (remindersBusy) return
-        remindersBusy = true
-        guarded("加载提醒", onError = {
-            remindersError = if (it.pushUnavailable()) null else "无法加载提醒：${it.message}"
-            remindersBusy = false
-        }) {
-            remindersError = null
-            remindersUnavailable = null
-            try {
-                // /info may have been read before a chat channel was paired. A 409 from the list
-                // is authoritative, so retrying here also refreshes the reason the page shows.
-                serverInfo = api.info(conn())
-                reminders = api.reminders(conn())
-            } catch (err: Exception) {
-                remindersUnavailable = err.pushUnavailableReason()
-                throw err
-            } finally {
-                remindersBusy = false
-            }
-        }
-    }
-
-    private fun refreshRemindersQuietly() = quietly({ remindersError = "无法加载提醒：$it" }) {
-        try {
-            serverInfo = api.info(conn())
-            reminders = api.reminders(conn())
-            remindersError = null
-            remindersUnavailable = null
-        } catch (err: Exception) {
-            remindersUnavailable = err.pushUnavailableReason()
-            throw err
-        }
-    }
-
-    fun refreshSchedules() {
-        if (schedulesBusy) return
-        schedulesBusy = true
-        guarded("加载定时任务", onError = {
-            schedulesError = if (it is ApiException && it.code == 409) null else "无法加载定时任务：${it.message}"
-            schedulesBusy = false
-        }) {
-            schedulesError = null
-            schedulesUnavailable = null
-            try {
-                serverInfo = api.info(conn())
-                schedules = api.schedules(conn())
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                schedulesUnavailable = err.pushUnavailableReason()
-                throw err
-            } finally {
-                schedulesBusy = false
-            }
-        }
-    }
-
-    private fun refreshSchedulesQuietly() = quietly({ schedulesError = "无法加载定时任务：$it" }) {
-        try {
-            serverInfo = api.info(conn())
-            schedules = api.schedules(conn())
-            schedulesError = null
-            schedulesUnavailable = null
-        } catch (err: Exception) {
-            schedulesUnavailable = err.pushUnavailableReason()
-            throw err
-        }
-    }
-
-    /** The server's 409 here means the deployment has no chat delivery target. */
-    private fun Throwable.pushUnavailableReason(): String? =
-        if (this is ApiException && code == 409) message else null
-
-    private fun Throwable.pushUnavailable(): Boolean = this is ApiException && code == 409
-
-    fun refreshStatus() {
-        if (statusBusy) return
-        statusBusy = true
-        guarded("加载状态", onError = { statusError = "无法加载运行状态：${it.message}" }) {
-            statusError = null
-            try {
-                status = api.status(conn())
-                val (summary, days) = api.usage(conn())
-                usage = summary
-                trend = days
-                dailyReport = api.usageReport(conn())
-                serverInfo = api.info(conn())
-                budgetStatus = runCatching { api.budget(conn()) }.getOrNull()
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                statusError = "无法加载运行状态：${err.message}"
-            }
-            statusBusy = false
-        }
-    }
-
-    fun updateBudget(dailyUsd: Double?, monthlyUsd: Double?, onDone: (Boolean) -> Unit = {}) {
-        viewModelScope.launch {
-            try {
-                val res = api.setBudget(conn(), dailyUsd, monthlyUsd)
-                budgetStatus = res
-                toast = res.message ?: "费用预算已更新"
-                onDone(true)
-            } catch (err: Exception) {
-                toast = "更新预算失败：${err.message}"
-                onDone(false)
-            }
-        }
-    }
-
-    fun refreshApprovals() {
-        if (approvalsBusy) return
-        approvalsBusy = true
-        viewModelScope.launch {
-            try {
-                approvalsView = api.approvals(conn())
-                approvalsError = null
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                approvalsError = "读取审批列表失败：${err.message}"
-            } finally {
-                approvalsBusy = false
-            }
-        }
-    }
-
-    fun refreshApprovalsQuietly() {
-        silent {
-            approvalsView = api.approvals(conn())
-            approvalsError = null
-        }
-    }
-
-    fun setApprovalMode(mode: String, onDone: () -> Unit = {}) {
-        viewModelScope.launch {
-            try {
-                val res = api.setApprovalMode(conn(), mode)
-                approvalsView = res
-                approvalsActionError = null
-                toast = res.message ?: "审批模式已更新"
-            } catch (err: Exception) {
-                approvalsActionError = "切换审批模式失败：${err.message}"
-            } finally {
-                onDone()
-            }
-        }
-    }
-
-    fun decideApproval(id: String, decision: String) {
-        viewModelScope.launch {
-            try {
-                val res = api.decideApproval(conn(), id, decision)
-                approvalsView = res
-                approvalsActionError = null
-                toast = res.message ?: "已处理审批请求"
-            } catch (err: Exception) {
-                approvalsActionError = "处理审批失败：${err.message}"
-            }
-        }
-    }
-
-    fun refreshWebhooks() {
-        if (webhooksBusy) return
-        webhooksBusy = true
-        viewModelScope.launch {
-            try {
-                webhooksView = api.webhooks(conn())
-                webhooksError = null
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                webhooksError = "读取 Webhook 列表失败：${err.message}"
-            } finally {
-                webhooksBusy = false
-            }
-        }
-    }
-
-    fun createWebhook(name: String, promptTemplate: String, onDone: (Boolean) -> Unit = {}) {
-        if (webhooksBusy) {
-            onDone(false)
-            return
-        }
-        webhooksBusy = true
-        viewModelScope.launch {
-            try {
-                val res = api.createWebhook(conn(), name, promptTemplate)
-                webhooksView = WebhooksView(hooks = res.hooks, triggerBaseUrl = res.triggerBaseUrl ?: webhooksView?.triggerBaseUrl)
-                webhooksActionError = null
-                toast = res.message ?: "已创建 Webhook"
-                onDone(true)
-            } catch (err: Exception) {
-                webhooksActionError = "创建 Webhook 失败：${err.message}"
-                onDone(false)
-            } finally {
-                webhooksBusy = false
-            }
-        }
-    }
-
-    fun toggleWebhook(id: String) {
-        if (webhooksBusy) return
-        webhooksBusy = true
-        viewModelScope.launch {
-            try {
-                val res = api.toggleWebhook(conn(), id)
-                webhooksView = WebhooksView(hooks = res.hooks, triggerBaseUrl = webhooksView?.triggerBaseUrl)
-                webhooksActionError = null
-                toast = res.message ?: "已切换状态"
-            } catch (err: Exception) {
-                webhooksActionError = "切换 Webhook 状态失败：${err.message}"
-            } finally {
-                webhooksBusy = false
-            }
-        }
-    }
-
-    fun testWebhook(id: String) {
-        if (webhooksBusy) return
-        webhooksBusy = true
-        viewModelScope.launch {
-            try {
-                val res = api.testWebhook(conn(), id)
-                webhooksView = WebhooksView(hooks = res.hooks, triggerBaseUrl = webhooksView?.triggerBaseUrl)
-                webhooksActionError = null
-                toast = res.message ?: "已触发测试"
-            } catch (err: Exception) {
-                webhooksActionError = "测试 Webhook 失败：${err.message}"
-            } finally {
-                webhooksBusy = false
-            }
-        }
-    }
-
-    fun deleteWebhook(id: String, onDone: (Boolean) -> Unit = {}) {
-        if (webhooksBusy) {
-            onDone(false)
-            return
-        }
-        webhooksBusy = true
-        viewModelScope.launch {
-            try {
-                val res = api.deleteWebhook(conn(), id)
-                webhooksView = WebhooksView(hooks = res.hooks, triggerBaseUrl = webhooksView?.triggerBaseUrl)
-                webhooksActionError = null
-                toast = res.message ?: "已删除 Webhook"
-                onDone(true)
-            } catch (err: Exception) {
-                webhooksActionError = "删除 Webhook 失败：${err.message}"
-                onDone(false)
-            } finally {
-                webhooksBusy = false
-            }
         }
     }
 
@@ -3253,7 +1874,7 @@ class AppViewModel(
     }
 
     /** The help copy and the command list come from one endpoint, so they never drift apart. */
-    private suspend fun loadHelp() {
+    internal suspend fun loadHelp() {
         val view = api.help(conn())
         helpView = view
         botCommands = view.commands
@@ -3417,6 +2038,72 @@ class AppViewModel(
         }
     }
 
+    fun toggleDryRun() {
+        dryRunNext = !dryRunNext
+        toast = if (dryRunNext) "下一条消息将只读演练，仅 OpenCode 支持" else "已关闭只读演练"
+    }
+
+    fun pauseCurrent() {
+        val id = messages.lastOrNull {
+            it.taskId != null && (it.status == "queued" || it.status == "running")
+        }?.taskId
+        if (id == null) {
+            toast = "当前没有正在执行的任务"
+            return
+        }
+        pauseTask(id)
+    }
+
+    fun pauseTask(id: String) {
+        guarded("暂停任务", onError = { connectionError = "暂停失败：${it.message}" }) {
+            try {
+                val task = api.pauseTask(conn(), id)
+                applyTaskSnapshot(id, task)
+                toast = "已保存检查点"
+            } catch (err: ApiException) {
+                if (err.code != 409) throw err
+                toast = "任务已经结束"
+            }
+        }
+    }
+
+    fun resumeTask(id: String) {
+        guarded("继续任务", onError = { connectionError = "继续失败：${it.message}" }) {
+            val task = api.resumeTask(conn(), id)
+            updateMessage(id) { it.copy(status = task.status, text = "", progress = task.progress, partial = task.partial) }
+            persistMessages()
+            pollTask(id)
+            toast = "已从检查点继续"
+        }
+    }
+
+    fun resumeLastPaused() {
+        val id = messages.lastOrNull { it.taskId != null && it.status == "paused" }?.taskId
+        if (id == null) {
+            toast = "没有已暂停的任务"
+            return
+        }
+        resumeTask(id)
+    }
+
+    fun setFrozen(active: Boolean, reason: String? = null) {
+        guarded("切换全局冻结", onError = { connectionError = "冻结操作失败：${it.message}" }) {
+            freezeState = api.setFreeze(conn(), active, reason)
+            toast = if (freezeState.active) "已全局冻结" else "已解除全局冻结"
+            refreshQueue()
+        }
+    }
+
+    fun refreshFreeze() {
+        guarded("加载冻结状态", onError = { connectionError = "无法读取冻结状态：${it.message}" }) {
+            freezeState = api.freezeStatus(conn())
+        }
+    }
+
+    private fun refreshFreezeQuietly() = silent {
+        freezeState = api.freezeStatus(conn())
+    }
+
     fun stopTask(id: String) {
         guarded("停止任务", onError = { queueActionError = "停止任务失败：${it.message}" }) {
             try {
@@ -3532,81 +2219,6 @@ class AppViewModel(
         }
     }
 
-    fun refreshAccess() {
-        guarded("加载白名单", onError = { accessError = "无法加载白名单：${it.message}" }) {
-            accessError = null
-            val info = api.access(conn())
-            accessUsers = info.users
-            allowAllUsers = info.allowAll
-        }
-    }
-
-    private fun refreshAccessQuietly() = quietly({ accessError = "无法加载白名单：$it" }) {
-        val info = api.access(conn())
-        accessUsers = info.users
-        allowAllUsers = info.allowAll
-        accessError = null
-    }
-
-    /** Returns false for an empty/invalid draft; [onResult] reports the server outcome. */
-    fun addAccess(id: String, onResult: (Boolean) -> Unit = {}): Boolean {
-        val trimmed = id.trim()
-        if (trimmed.length !in 1..20 || !trimmed.all(Char::isDigit)) {
-            accessActionError = "用户 ID 只能是 20 位以内的数字"
-            accessDraftRejected = true
-            onResult(false)
-            return false
-        }
-        accessActionError = null
-        accessDraftRejected = false
-        viewModelScope.launch {
-            try {
-                val result: AccessResult = api.addAccess(conn(), trimmed)
-                accessUsers = result.users
-                allowAllUsers = result.allowAll
-                toast = result.message ?: "已加入白名单"
-                accessDraftRejected = false
-                onResult(true)
-            } catch (err: Exception) {
-                accessActionError = "添加白名单失败：${err.message}"
-                accessDraftRejected = true
-                if (screen == Screen.Chat) connectionError = accessActionError
-                onResult(false)
-            }
-        }
-        return true
-    }
-
-    fun removeAccess(id: String, onResult: (Boolean) -> Unit = {}) {
-        accessActionError = null
-        viewModelScope.launch {
-            try {
-                val result: AccessResult = api.removeAccess(conn(), id)
-                accessUsers = result.users
-                allowAllUsers = result.allowAll
-                toast = result.message ?: "已移出白名单"
-                onResult(true)
-            } catch (err: Exception) {
-                accessActionError = "移除白名单失败：${err.message}"
-                if (screen == Screen.Chat) connectionError = accessActionError
-                accessDraftRejected = true
-                onResult(false)
-            }
-        }
-    }
-
-    fun refreshAliases() {
-        guarded("加载快捷指令", onError = { aliasesError = "无法加载快捷指令：${it.message}" }) {
-            aliasesError = null
-            aliases = api.aliases(conn())
-        }
-    }
-
-    private fun refreshAliasesQuietly() = quietly({ aliasesError = "无法加载快捷指令：$it" }) {
-        aliases = api.aliases(conn())
-        aliasesError = null
-    }
-
     /** Newest notice already inserted; persisted so a restart does not repeat the list. */
     private var noticesCursor: Long
         get() = appContext.getSharedPreferences("agentbot", android.content.Context.MODE_PRIVATE)
@@ -3627,6 +2239,7 @@ class AppViewModel(
         val now = System.currentTimeMillis()
         if (now - noticesPolledAt < 60_000) return
         noticesPolledAt = now
+        refreshFreezeQuietly()
         viewModelScope.launch {
             try {
                 val cursor = noticesCursor
@@ -3673,659 +2286,6 @@ class AppViewModel(
                     noticesFailures = 0
                     toast = "无法获取提醒：${err.message}"
                 }
-            }
-        }
-    }
-
-    fun refreshAccounts() {
-        guarded("加载账号库", onError = { accountLoadError = "无法加载账号库：${it.message}" }) {
-            accountLoadError = null
-            val list = api.accounts(conn())
-            accounts = list.accounts
-            accountCategories = list.categories
-            accountTags = list.tags
-            revealedAccounts = emptyMap()
-        }
-    }
-
-    fun filterAccounts(category: String?) {
-        accountFilter = category
-    }
-
-    fun addAccount(
-        name: String,
-        username: String,
-        password: String?,
-        category: String?,
-        url: String?,
-        notes: String?,
-        tags: List<String> = emptyList(),
-        extras: Map<String, String> = emptyMap(),
-    ) {
-        if (accountBusy) return
-        accountBusy = true
-        viewModelScope.launch {
-            try {
-                toast = api.addAccount(conn(), name, username, password, category, url, notes, tags, extras)
-                accountError = null
-                refreshAccounts()
-            } catch (err: Exception) {
-                accountError = "保存失败：${err.message}"
-            } finally {
-                accountBusy = false
-            }
-        }
-    }
-
-    /** Rewrites an entry; a blank password means "keep the stored one". */
-    fun updateAccount(
-        id: String,
-        name: String,
-        username: String,
-        password: String?,
-        category: String,
-        url: String,
-        notes: String,
-        tags: List<String>,
-        extras: Map<String, String>,
-    ) {
-        if (accountBusy) return
-        accountBusy = true
-        viewModelScope.launch {
-            try {
-                toast = api.updateAccount(conn(), id, name, username, password, category, url, notes, tags, extras)
-                accountError = null
-                refreshAccounts()
-            } catch (err: Exception) {
-                accountError = "保存失败：${err.message}"
-            } finally {
-                accountBusy = false
-            }
-        }
-    }
-
-    /** Reveals one password; the map is cleared on the next refresh. */
-    fun revealAccount(id: String) {
-        viewModelScope.launch {
-            try {
-                revealedAccounts = revealedAccounts + (id to api.revealAccount(conn(), id))
-            } catch (err: Exception) {
-                accountError = "读取密码失败：${err.message}"
-            }
-        }
-    }
-
-    fun hideAccount(id: String) {
-        revealedAccounts = revealedAccounts - id
-    }
-
-    /** Drops every decrypted password; called when the vault screen goes away. */
-    fun forgetRevealedAccounts() {
-        revealedAccounts = emptyMap()
-    }
-
-    fun deleteAccount(id: String) {
-        viewModelScope.launch {
-            try {
-                toast = api.deleteAccount(conn(), id)
-                revealedAccounts = revealedAccounts - id
-                refreshAccounts()
-            } catch (err: Exception) {
-                accountError = "删除失败：${err.message}"
-            }
-        }
-    }
-
-    /** Silent refresh for the chat palette; a failed lookup must not paint an error banner. */
-    fun refreshPalette() {
-        silent {
-            aliases = api.aliases(conn())
-            // The "/" palette needs the bot's own command words; they ride on /help
-            if (botCommands.isEmpty()) loadHelp()
-        }
-    }
-
-    /** Input format matches `/alias add 名称 指令内容`: first word is the name. */
-    fun addAlias(input: String, onResult: (Boolean) -> Unit = {}): Boolean {
-        val trimmed = input.trim()
-        val name = trimmed.substringBefore(' ').removePrefix("/")
-        val expansion = trimmed.substringAfter(' ', "").trim()
-        if (name.isEmpty() || expansion.isEmpty()) {
-            aliasesActionError = "用法：名称 指令内容，例如：code 审查当前目录的代码"
-            aliasesDraftRejected = true
-            onResult(false)
-            return false
-        }
-        aliasesActionError = null
-        aliasesDraftRejected = false
-        viewModelScope.launch {
-            try {
-                toast = api.addAlias(conn(), name, expansion)
-                refreshAliases()
-                onResult(true)
-            } catch (err: Exception) {
-                aliasesActionError = "创建快捷指令失败：${err.message}"
-                aliasesDraftRejected = true
-                if (screen == Screen.Chat) connectionError = aliasesActionError
-                onResult(false)
-            }
-        }
-        return true
-    }
-
-    fun deleteAlias(name: String, onResult: (Boolean) -> Unit = {}) {
-        aliasesActionError = null
-        viewModelScope.launch {
-            try {
-                api.deleteAlias(conn(), name)
-                refreshAliases()
-                toast = "已删除 /$name"
-                onResult(true)
-            } catch (err: Exception) {
-                aliasesActionError = "删除快捷指令失败：${err.message}"
-                aliasesDraftRejected = true
-                if (screen == Screen.Chat) connectionError = aliasesActionError
-                onResult(false)
-            }
-        }
-    }
-
-    fun refreshProxies() {
-        guarded("加载代理", onError = { proxiesError = "无法加载代理：${it.message}" }) {
-            proxiesError = null
-            val list = api.proxies(conn())
-            proxies = list.proxies
-            activeProxyId = list.active
-        }
-    }
-
-    private fun refreshProxiesQuietly() = quietly({ proxiesError = "无法加载代理：$it" }) {
-        val list = api.proxies(conn())
-        proxies = list.proxies
-        activeProxyId = list.active
-        proxiesError = null
-    }
-
-    /** Returns false for an empty draft; [onResult] reports the server outcome. */
-    fun addProxy(input: String, onResult: (Boolean) -> Unit = {}): Boolean {
-        val trimmed = input.trim()
-        if (trimmed.isEmpty()) {
-            proxyActionError = "填写代理地址，例如 socks5://127.0.0.1:1080"
-            proxyDraftRejected = true
-            onResult(false)
-            return false
-        }
-        val url = trimmed.substringBefore(' ')
-        val name = trimmed.substringAfter(' ', "").trim().ifEmpty { null }
-        proxyActionError = null
-        proxyDraftRejected = false
-        viewModelScope.launch {
-            proxyBusy = true
-            try {
-                val result = api.addProxy(conn(), url, name)
-                toast = result.message ?: "代理已添加"
-                refreshProxies()
-                onResult(true)
-            } catch (err: Exception) {
-                proxyActionError = "添加代理失败：${err.message}"
-                proxyDraftRejected = true
-                onResult(false)
-            } finally {
-                proxyBusy = false
-            }
-        }
-        return true
-    }
-
-    fun useProxy(id: Int) {
-        proxyActionError = null
-        viewModelScope.launch {
-            proxyBusy = true
-            try {
-                val result = api.useProxy(conn(), id)
-                toast = result.message ?: "代理已启用"
-                proxyTestMessage = null
-                refreshProxies()
-            } catch (err: Exception) {
-                proxyActionError = "启用代理失败：${err.message}"
-            } finally {
-                proxyBusy = false
-            }
-        }
-    }
-
-    fun testProxy(id: Int) {
-        proxyActionError = null
-        viewModelScope.launch {
-            proxyBusy = true
-            try {
-                val result = api.testProxy(conn(), id)
-                val latency = result.latencyMs?.let { " · ${it}ms" } ?: ""
-                proxyTestMessage = (if (result.ok) "连接正常" else "连接失败") + latency +
-                    (result.message?.takeIf { !result.ok }?.let { "：$it" } ?: "")
-            } catch (err: Exception) {
-                proxyTestMessage = null
-                proxyActionError = "测试代理失败：${err.message}"
-            } finally {
-                proxyBusy = false
-            }
-        }
-    }
-
-    fun removeProxy(id: Int, onResult: (Boolean) -> Unit = {}) {
-        proxyActionError = null
-        viewModelScope.launch {
-            proxyBusy = true
-            try {
-                toast = api.removeProxy(conn(), id)
-                refreshProxies()
-                onResult(true)
-            } catch (err: Exception) {
-                proxyActionError = "删除代理失败：${err.message}"
-                onResult(false)
-            } finally {
-                proxyBusy = false
-            }
-        }
-    }
-
-    fun disableProxy() {
-        proxyActionError = null
-        viewModelScope.launch {
-            proxyBusy = true
-            try {
-                toast = api.disableProxy(conn())
-                proxyTestMessage = null
-                refreshProxies()
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                proxyActionError = "停用代理失败：${err.message}"
-            } finally {
-                proxyBusy = false
-            }
-        }
-    }
-
-    fun refreshDiagnostics() {
-        viewModelScope.launch {
-            opsBusy = true
-            diagnosticsError = null
-            try {
-                diagnostics = api.diagnostics(conn())
-                val release = api.releaseInfo(conn())
-                releaseInfo = release.release
-                startupCheck = release.startup
-            } catch (err: Exception) {
-                diagnostics = null
-                diagnosticsError = "加载诊断失败：${err.message ?: err.javaClass.simpleName}"
-            } finally {
-                opsBusy = false
-            }
-        }
-    }
-
-    private fun refreshDiagnosticsQuietly() = quietly({ diagnosticsError = "加载诊断失败：$it" }) {
-        val loaded = api.diagnostics(conn())
-        val release = api.releaseInfo(conn())
-        diagnostics = loaded
-        releaseInfo = release.release
-        startupCheck = release.startup
-        diagnosticsError = null
-    }
-
-    fun refreshAndroidRelease() {
-        viewModelScope.launch {
-            appUpdateError = null
-            try {
-                androidRelease = api.androidRelease(conn(), appVersionCode.toInt())
-            } catch (err: Exception) {
-                appUpdateError = "检查更新失败：${err.message}"
-            }
-        }
-    }
-
-    private fun refreshAndroidReleaseQuietly() = quietly({ appUpdateError = "检查更新失败：$it" }) {
-        val release = api.androidRelease(conn(), appVersionCode.toInt())
-        androidRelease = release
-        appUpdateError = null
-        if (release?.updateAvailable == true) {
-            // One notice per published version: the timer must not turn into a reminder loop.
-            val version = release.versionName ?: release.versionCode?.toString()
-            if (version != null && version != appUpdateNotified) {
-                appUpdateNotified = version
-                TaskNotifier.appUpdateAvailable(appContext, version)
-            }
-        }
-    }
-
-    /**
-     * Downloads, verifies and opens the system installer. A debug build and a release build
-     * carry different signatures, so replacing one with the other requires an uninstall and
-     * loses this phone's local settings; the server never hides that constraint.
-     */
-    fun downloadAndInstallAppUpdate() {
-        if (appUpdateStage != null) return
-        val release = androidRelease ?: return
-        val versionCode = release.versionCode ?: return
-        val sha256 = release.sha256?.lowercase()
-        if (!release.configured || sha256 == null || !Regex("^[0-9a-f]{64}$").matches(sha256)) {
-            appUpdateError = "服务器没有提供可校验的 APK 清单"
-            return
-        }
-        if (versionCode <= appVersionCode) {
-            appUpdateError = "当前已是最新版本（${appVersionName.ifBlank { appVersionCode.toString() }}）"
-            return
-        }
-        viewModelScope.launch {
-            appUpdateError = null
-            appUpdateStage = "下载中"
-            try {
-                val dir = File(appContext.cacheDir, "updates")
-                dir.mkdirs()
-                val apk = File(dir, "agent-bot-v${release.versionName ?: versionCode}.apk")
-                // Always fetch a newly published build; a cached file with the same name
-                // could belong to a previous manifest with a different checksum.
-                if (apk.exists()) apk.delete()
-                val downloaded = api.downloadAndroidRelease(conn(), apk, release.size)
-                appUpdateStage = "校验中"
-                val actual = withContext(Dispatchers.IO) { sha256Of(downloaded) }
-                if (actual != sha256) {
-                    downloaded.delete()
-                    throw ApiException(0, "APK 校验失败：SHA-256 与清单不一致，已删除下载文件")
-                }
-                // Manifest size is optional (0 means unknown), but an APK produced by the
-                // release pipeline is never empty. Refuse a zero-byte cache hit too, otherwise
-                // a failed earlier download could reach the installer without a hash mismatch.
-                if (downloaded.length() <= 0) {
-                    downloaded.delete()
-                    throw ApiException(0, "APK 下载为空，已删除文件")
-                }
-                appUpdateStage = "安装中"
-                pendingInstallApk = downloaded
-                // A fresh user-initiated download may follow a denied permission page, so allow
-                // Settings to open again instead of leaving the button silently inactive.
-                installSettingsOpened = false
-                openInstaller(downloaded)
-            } catch (err: ActivityNotFoundException) {
-                appUpdateError = "没有可用的 APK 安装器，请允许浏览器/文件管理器安装应用"
-            } catch (err: Exception) {
-                appUpdateError = "应用更新失败：${err.message}"
-            } finally {
-                appUpdateStage = null
-            }
-        }
-    }
-
-    private fun sha256Of(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    private fun openInstaller(apk: File) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !appContext.packageManager.canRequestPackageInstalls()
-        ) {
-            pendingInstallApk = apk
-            appUpdateError = "请允许本应用安装未知来源应用；授权并返回后会自动继续安装，无需再次点击"
-            if (!installSettingsOpened) {
-                installSettingsOpened = true
-                val settings = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${appContext.packageName}"))
-                settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                appContext.startActivity(settings)
-            }
-            return
-        }
-        val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.files", apk)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        appContext.startActivity(intent)
-        // The system installer now owns the APK; a later foreground return is not a retry.
-        pendingInstallApk = null
-        installSettingsOpened = false
-    }
-
-    /** Continues an update once the user returns from the install-permission page. */
-    private fun resumePendingInstall() {
-        val apk = pendingInstallApk ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !appContext.packageManager.canRequestPackageInstalls()
-        ) {
-            return
-        }
-        appUpdateError = null
-        try {
-            openInstaller(apk)
-        } catch (err: ActivityNotFoundException) {
-            appUpdateError = "没有可用的 APK 安装器，请允许浏览器/文件管理器安装应用"
-        } catch (err: Exception) {
-            appUpdateError = "应用更新失败：${err.message}"
-        }
-    }
-
-    fun refreshOpsService() {
-        guarded("加载服务状态", onError = { serviceStatusError = "无法加载服务状态：${it.message}" }) {
-            serviceStatus = api.opsService(conn())
-            serviceStatusError = null
-        }
-    }
-
-    private fun refreshOpsServiceQuietly() = quietly({ serviceStatusError = "无法加载服务状态：$it" }) {
-        serviceStatus = api.opsService(conn())
-        serviceStatusError = null
-    }
-
-    /** Runs an /ops action; update/check/restart can take minutes and block the button. */
-    fun runOpsAction(path: String, label: String) {
-        if (opsActionBusy != null) return
-        viewModelScope.launch {
-            opsActionBusy = label
-            try {
-                val result = api.runOps(conn(), path)
-                opsResult = result
-                toast = result.message ?: "${label}完成"
-                if (path.startsWith("service")) refreshOpsService()
-            } catch (err: Exception) {
-                // A restart may kill the process that is answering this request
-                if (path == "restart") toast = "已发送重启指令（连接可能短暂中断，稍后刷新）"
-                else connectionError = "${label}失败：${err.message}"
-            } finally {
-                opsActionBusy = null
-            }
-        }
-    }
-
-    fun clearOpsResult() {
-        opsResult = null
-    }
-
-    /** 干跑检查更新：与 Telegram「🔍 检查更新」一致，不改动服务器工作区。 */
-    fun checkForUpdates() {
-        if (opsActionBusy != null) return
-        viewModelScope.launch {
-            opsActionBusy = "检查更新"
-            try {
-                val result = api.checkUpdate(conn())
-                opsResult = result
-                toast = result.message ?: "检查完成"
-            } catch (err: Exception) {
-                connectionError = "检查更新失败：${err.message}"
-            } finally {
-                opsActionBusy = null
-            }
-        }
-    }
-
-    fun refreshLogs(source: String = logSource, lines: Int = logLines) {
-        logSource = source
-        logLines = lines
-        viewModelScope.launch {
-            opsBusy = true
-            try {
-                logTail = api.logs(conn(), source, lines)
-                logError = null
-            } catch (err: Exception) {
-                logError = "加载日志失败：${err.message}"
-            } finally {
-                opsBusy = false
-            }
-        }
-    }
-
-    private fun refreshLogsQuietly() = quietly({ logError = "加载日志失败：$it" }) {
-        logTail = api.logs(conn(), logSource, logLines)
-        logError = null
-    }
-
-    /** Installs, updates or uninstalls an Agent CLI; the caller confirms first. */
-    fun runAgentAction(engine: String, action: String) {
-        if (agentBusy != null) return
-        viewModelScope.launch {
-            agentBusy = engine
-            try {
-                // The dialog already showed the command, so a removal the bot did not perform
-                // can go ahead without a second round trip.
-                val result = api.agentAction(conn(), engine, action, confirm = action == "uninstall")
-                agentResult = result
-                toast = result.message ?: "操作完成"
-                agents = api.agents(conn())
-                session = api.session(conn())
-            } catch (err: Exception) {
-                connectionError = "操作失败：${err.message}"
-            } finally {
-                agentBusy = null
-            }
-        }
-    }
-
-    fun clearAgentResult() {
-        agentResult = null
-    }
-
-    fun switchAgent(engine: String) {
-        guarded("切换引擎") { applyEngine(engine) }
-    }
-
-    private suspend fun applyEngine(engine: String) {
-        val result = api.switchAgent(conn(), engine)
-        session = result.session
-        // The server's own note covers "already on this engine" and a missing CLI binary
-        toast = result.message ?: "已切换到 ${result.session.engineLabel ?: engine}"
-        refreshModels()
-    }
-
-    /** `/agent <id>` resolves against the server's engine list, the way Telegram's `/agent` does. */
-    fun switchAgentByQuery(query: String) {
-        val wanted = query.trim().lowercase()
-        guarded("切换引擎") {
-            if (agents.isEmpty()) agents = api.agents(conn())
-            val hit = agents.matchEngine(wanted)
-            if (hit == null) {
-                val ids = agents.map { it.id }
-                // An older server does not list the built-in engine, so always name it
-                val choices = if ("opencode" in ids) ids else ids + "opencode"
-                connectionError = "未识别的 Agent 引擎：$query，可选：${choices.joinToString("、")}"
-            } else {
-                applyEngine(hit.id)
-            }
-        }
-    }
-
-    fun setModel(model: ModelEntry) {
-        guarded("切换模型") { applyModel(model) }
-    }
-
-    private suspend fun applyModel(model: ModelEntry) {
-        val message = api.setModel(conn(), model.value)
-        session = api.session(conn())
-        toast = message
-    }
-
-    /** `/model <id|label>` picks a listed model, matching the same words Telegram accepts. */
-    fun selectModelByQuery(query: String) {
-        val wanted = query.trim().lowercase()
-        guarded("切换模型") {
-            if (modelChoices.models.isEmpty()) modelChoices = api.models(conn())
-            val hit = modelChoices.models.matchModel(wanted)
-            if (hit == null) {
-                connectionError = modelMissMessage(modelChoices, query)
-            } else {
-                applyModel(hit)
-            }
-        }
-    }
-
-    /** Telegram's refusal for a `/model <word>` that lands on nothing, worded per engine. */
-    private fun modelMissMessage(choices: ModelChoices, query: String): String {
-        if (choices.models.isNotEmpty()) {
-            return "未找到模型：$query，可选：${choices.models.joinToString("、") { it.label }}"
-        }
-        return choices.modelHint?.let {
-            "当前没有可列出的模型：$it（仍可直接输入模型 ID）"
-        } ?: "该引擎没有返回模型信息；可在「引擎管理」改用 OpenCode，或直接发送 /model <模型ID>。"
-    }
-
-    /** `/engine <id>` pins the next message to a CLI engine without touching the session. */
-    fun pinEngineByQuery(query: String) {
-        val wanted = query.trim().lowercase()
-        if (wanted == "opencode") {
-            // The built-in engine is listed now, but a pin only means "use something else",
-            // so asking for OpenCode clears it rather than pinning its id
-            updateOneOffEngine(null)
-            toast = "下一条消息交给 OpenCode"
-            return
-        }
-        guarded("设置一次性引擎") {
-            if (agents.isEmpty()) agents = api.agents(conn())
-            val hit = agents.matchEngine(wanted)
-            if (hit == null) {
-                connectionError = "未识别的 Agent 引擎：$query"
-            } else {
-                updateOneOffEngine(hit.id)
-                toast = "下一条消息交给 ${hit.label}"
-            }
-        }
-    }
-
-    /** `/model! <id|label>` pins the next message's model for the pinned engine. */
-    fun pinModelByQuery(query: String) {
-        val wanted = query.trim().lowercase()
-        val local = if (oneOffEngine != null) oneOffChoices else modelChoices
-        local.models.matchModel(wanted)?.let {
-            updateOneOffModel(it.value)
-            toast = "下一条消息的模型：${it.label}"
-            return
-        }
-        guarded("设置一次性模型") {
-            val choices = api.models(conn(), oneOffModelEngine)
-            if (oneOffEngine != null) {
-                oneOffChoices = choices
-                oneOffModelsError = null
-            } else {
-                modelChoices = choices
-                modelsError = null
-            }
-            val hit = choices.models.matchModel(wanted)
-            // A CLI that lists nothing but names a format takes the word as typed, like Telegram
-            val raw = query.trim()
-            if (hit != null) {
-                updateOneOffModel(hit.value)
-                toast = "下一条消息的模型：${hit.label}"
-            } else if (choices.models.isEmpty() && choices.modelHint != null) {
-                updateOneOffModel(raw)
-                toast = "下一条消息的模型：$raw"
-            } else {
-                connectionError = modelMissMessage(choices, query)
             }
         }
     }
@@ -4378,7 +2338,7 @@ class AppViewModel(
 
     /** `taskId/NAME` of the cards being submitted, so one tap cannot send a value twice. */
     var secretBusy by mutableStateOf<Set<String>>(emptySet())
-        private set
+        internal set
 
     /** Plain http:// without active message encryption: the value would cross the network readable. */
     val secretTransportExposed: Boolean
@@ -4447,13 +2407,13 @@ class AppViewModel(
     }
 
     var workspaceDiff by mutableStateOf<WorkspaceDiff?>(null)
-        private set
+        internal set
 
     var workspaceBusy by mutableStateOf(false)
-        private set
+        internal set
 
     var workspaceError by mutableStateOf<String?>(null)
-        private set
+        internal set
 
     fun clearWorkspaceError() {
         workspaceError = null
@@ -4617,7 +2577,7 @@ class AppViewModel(
 
     /** Asks the chat screen to open the one-off engine/model picker (a bare `/engine` or `/model!`). */
     var pinPickerRequested by mutableStateOf(false)
-        private set
+        internal set
 
     fun requestPinPicker() {
         pinPickerRequested = true
@@ -4628,13 +2588,14 @@ class AppViewModel(
     }
 
     /** Queues a prompt; returns false when it was rejected (busy or empty). */
-    fun send(text: String): Boolean {
+    fun send(text: String, dryRun: Boolean = false): Boolean {
         val raw = text.trim()
         // A bot command typed with arguments is executed, not sent to the AI, exactly
         // as Telegram's router does. Unknown words fall through as prompts.
         if (raw.startsWith("/") && runSlash(raw)) return true
         if (busy) return false
         val attachments = pendingAttachments
+        val useDryRun = dryRun || dryRunNext
         // A model pin without an engine pin still belongs to the session engine. Passing the
         // engine explicitly prevents the server from interpreting an unpinned model (which may
         // be a CLI-only id) as an OpenCode model.
@@ -4644,6 +2605,10 @@ class AppViewModel(
         // A quote needs a question to go with it; on its own it stays pinned to the composer
         val quote = quotedReply?.takeIf { raw.isNotEmpty() }
         val prompt = if (quote != null) withQuote(quote, raw) else raw
+        if (useDryRun && outbox.isNotEmpty()) {
+            toast = "只读演练需要联网；请先等离线消息发送完成"
+            return false
+        }
         // While messages wait offline, a new one joins the end of the line so the order holds
         if (outbox.isNotEmpty()) {
             if (attachments.isNotEmpty()) {
@@ -4658,9 +2623,10 @@ class AppViewModel(
         viewModelScope.launch {
             try {
                 // `/name` shortcuts expand server-side with the bot's 3-hop rule, so submit as typed.
-                val task = api.submitTask(conn(), prompt, attachments, engine, model)
+                val task = api.submitTask(conn(), prompt, attachments, engine, model, if (useDryRun) "dry-run" else "run")
                 // Cleared only once the server took it: a failed send keeps both text and quote
                 if (quote != null) quotedReply = null
+                if (useDryRun) dryRunNext = false
                 oneOffEngine = null
                 oneOffModel = null
                 oneOffChoices = ModelChoices()
@@ -4671,7 +2637,7 @@ class AppViewModel(
                 val sentAt = System.currentTimeMillis()
                 val sent = attachments.map { SentAttachment(it.name, it.mime, it.sizeBytes) }
                 messages = messages + ChatMessage(ChatMessage.Role.USER, prompt, at = sentAt, attachments = sent) +
-                    ChatMessage(ChatMessage.Role.ASSISTANT, "", taskId = task.id, status = task.status, at = sentAt)
+                    ChatMessage(ChatMessage.Role.ASSISTANT, "", taskId = task.id, status = task.status, dryRun = task.isDryRun, at = sentAt)
                 persistMessages()
                 pollTask(task.id)
             } catch (err: CancellationException) {
@@ -4680,7 +2646,7 @@ class AppViewModel(
                 // The bot could not be reached at all, so it never saw this message: keep it on the
                 // phone and send it when the connection is back. A failure after the request may
                 // have arrived (a timeout) is not queued, because a resend could run it twice.
-                if (attachments.isEmpty() && neverReachedServer(err)) {
+                if (!useDryRun && attachments.isEmpty() && neverReachedServer(err)) {
                     enqueueOffline(prompt, engine, model)
                     toast = "暂时连不上服务器，消息已暂存，恢复后自动发送"
                 } else {
@@ -4980,13 +2946,13 @@ class AppViewModel(
                 errorCode = task.errorCode,
                 engineNote = task.engineNote,
                 progress = task.progress,
-                partial = task.partial?.takeIf { task.isRunning },
+                partial = task.partial?.takeIf { task.isRunning || task.isPaused },
                 startedAt = task.startedAt ?: it.startedAt,
                 media = task.media.ifEmpty { it.media },
                 secretRequests = task.secretRequests.ifEmpty { it.secretRequests },
             )
         }
-        if (!task.isRunning && !AppVisibility.foreground) TaskNotifier.taskSettled(appContext, task)
+        if (!task.isRunning && !task.isPaused && !AppVisibility.foreground) TaskNotifier.taskSettled(appContext, task)
     }
 
     private suspend fun pollTaskLoop(id: String) {
@@ -5252,7 +3218,7 @@ class AppViewModel(
 
     /** Entries whose download is in flight, so the card can show progress instead of silence. */
     var mediaExporting by mutableStateOf<Set<String>>(emptySet())
-        private set
+        internal set
 
     private fun mediaMimeType(media: TaskMedia): String = when (media.kind) {
         "video" -> "video/mp4"
@@ -5290,60 +3256,6 @@ class AppViewModel(
         val file = MediaCache.file(appContext, taskId, media.index, media.name)
         if (file.isFile && file.length() > 0) return file
         return api.taskMediaTo(conn(), taskId, media.index, file)
-    }
-
-    fun addReminder(text: String) {
-        guarded("添加提醒") {
-            api.addReminder(conn(), text)
-            refreshReminders()
-            toast = "提醒已创建"
-        }
-    }
-
-    fun deleteReminder(id: Long) {
-        guarded("删除提醒") {
-            api.deleteReminder(conn(), id)
-            refreshReminders()
-        }
-    }
-
-    /** 延后一条待触发提醒，并立即同步刷新列表时间。 */
-    fun snoozeReminder(id: Long, minutes: Int) {
-        guarded("延后提醒") {
-            api.snoozeReminder(conn(), id, minutes)
-            refreshReminders()
-            toast = "已延后 $minutes 分钟，列表已同步"
-        }
-    }
-
-    fun addSchedule(text: String) {
-        guarded("添加定时任务") {
-            api.addSchedule(conn(), text)
-            refreshSchedules()
-            toast = "定时任务已创建"
-        }
-    }
-
-    fun setSchedulePaused(id: Long, pause: Boolean) {
-        guarded("暂停/恢复") {
-            api.pauseSchedule(conn(), id, pause)
-            refreshSchedules()
-        }
-    }
-
-    fun deleteSchedule(id: Long) {
-        guarded("删除定时任务") {
-            api.deleteSchedule(conn(), id)
-            refreshSchedules()
-        }
-    }
-
-    fun runScheduleNow(id: Long) {
-        guarded("立即执行定时任务") {
-            api.runSchedule(conn(), id)
-            refreshSchedules()
-            toast = "已开始执行定时任务 #$id，结果会发送到当前聊天渠道"
-        }
     }
 
     fun clearQueue() {

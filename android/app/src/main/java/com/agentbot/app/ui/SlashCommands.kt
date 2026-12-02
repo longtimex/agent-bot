@@ -17,7 +17,7 @@ internal val ONE_OFF_WORDS = setOf("engine", "engine!", "model!")
  * is never submitted to the AI as a prompt.
  */
 internal val SLASH_COMMANDS = setOf(
-    "start", "menu", "help", "new", "sessions", "diff", "undo", "commit", "secrets", "stop", "retry", "queue", "history", "export",
+    "start", "menu", "help", "new", "sessions", "diff", "undo", "commit", "secrets", "stop", "retry", "queue", "pause", "resume", "dryrun", "freeze", "unfreeze", "browser", "history", "export",
     "status", "usage", "budget", "report", "id", "api", "agent", "agents", "model", "dir", "timezone",
     "remind", "reminders", "cancel", "schedule", "approvals", "hooks", "env", "access", "alias", "account", "proxy",
     "cc", "magpie", "ops", "logs", "diag", "update", "restart", "service",
@@ -148,6 +148,15 @@ internal fun applySlashCommand(vm: AppViewModel, name: String, arg: String) {
         "secrets" -> if (arg.lowercase() in CLEAR_WORDS) vm.clearSecrets() else vm.showSecrets()
         "stop" -> vm.stop()
         "retry" -> vm.retryLastTask()
+        "pause" -> vm.pauseCurrent()
+        "resume" -> vm.resumeLastPaused()
+        "dryrun" -> if (arg.isBlank()) vm.toggleDryRun() else vm.send(arg, dryRun = true)
+        "freeze" -> vm.setFrozen(true, arg.ifBlank { "Android 应急冻结" })
+        "unfreeze" -> vm.setFrozen(false)
+        "browser" -> {
+            if (arg.isNotBlank()) vm.openBrowser(arg)
+            vm.navigate(Screen.Browser)
+        }
 
         "queue" -> if (arg.lowercase() in CLEAR_WORDS) vm.clearQueue() else vm.navigate(Screen.Queue)
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 
 /**
  * The App decodes JSON with `ignoreUnknownKeys`, so a field the two sides name differently
@@ -7,14 +8,18 @@ import { existsSync, readFileSync } from "node:fs"
  * sandbox's toolchain looks across the Kotlin/TypeScript boundary, so every gate that does
  * reads the App's models through here.
  */
-export const APP_MODELS_SOURCE = "android/app/src/main/java/com/agentbot/app/data/ApiModels.kt"
+export const APP_DATA_DIR = "android/app/src/main/java/com/agentbot/app/data"
+export const APP_MODELS_SOURCE = `${APP_DATA_DIR}/ApiModels.kt`
 
 let cached: string | undefined
 
 function modelsSource(): string {
   if (cached === undefined) {
     assert.ok(existsSync(APP_MODELS_SOURCE), `${APP_MODELS_SOURCE} is missing, so the App's models cannot be checked`)
-    cached = readFileSync(APP_MODELS_SOURCE, "utf8")
+    const modelFiles = readdirSync(APP_DATA_DIR)
+      .filter((name) => /^ApiModels\w*\.kt$/.test(name))
+      .sort()
+    cached = modelFiles.map((name) => readFileSync(join(APP_DATA_DIR, name), "utf8")).join("\n")
   }
   return cached
 }

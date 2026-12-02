@@ -2,6 +2,7 @@ import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { delimiter, join } from "node:path"
 import process from "node:process"
+import { browserCliEnv } from "./browserCliHint.js"
 
 // Global installs done by the Bot itself (npm -g, pip --user, cargo, bun, pnpm) land in per-user bin
 // directories that systemd, cron and non-login shells usually leave out of PATH.
@@ -123,7 +124,7 @@ export function childEnv(env: Record<string, string | undefined>): Record<string
  * while retaining only OpenCode's own HTTP Basic auth variables when configured.
  */
 export function opencodeServerEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
-  const out = childEnv(env)
+  const out = { ...childEnv(env), ...browserCliEnv() }
   if (env.OPENCODE_SERVER_USERNAME !== undefined) out.OPENCODE_SERVER_USERNAME = env.OPENCODE_SERVER_USERNAME
   if (env.OPENCODE_SERVER_PASSWORD !== undefined) out.OPENCODE_SERVER_PASSWORD = env.OPENCODE_SERVER_PASSWORD
   return out
