@@ -153,10 +153,9 @@ internal fun applySlashCommand(vm: AppViewModel, name: String, arg: String) {
         "dryrun" -> if (arg.isBlank()) vm.toggleDryRun() else vm.send(arg, dryRun = true)
         "freeze" -> vm.setFrozen(true, arg.ifBlank { "Android 应急冻结" })
         "unfreeze" -> vm.setFrozen(false)
-        "browser" -> {
-            if (arg.isNotBlank()) vm.openBrowser(arg)
-            vm.navigate(Screen.Browser)
-        }
+        // The browser viewer is still being written; the command stays so /browser does not
+        // look broken, but it only explains itself
+        "browser" -> vm.showToast("浏览器实时操作暂未开放，服务端已就绪")
 
         "queue" -> if (arg.lowercase() in CLEAR_WORDS) vm.clearQueue() else vm.navigate(Screen.Queue)
 
