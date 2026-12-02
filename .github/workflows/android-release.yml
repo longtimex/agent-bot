@@ -161,6 +161,10 @@ jobs:
             grep -E "^e: |error: " gradle.log | head -10 | while IFS= read -r line; do
               echo "::error title=build::$line"
             done
+            # Anything else (Gradle failure, missing SDK, OOM) only shows in the tail
+            tail -12 gradle.log | while IFS= read -r line; do
+              echo "::error title=tail::${line}"
+            done
             exit 1
           }
 

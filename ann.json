@@ -1,7 +1,7 @@
 [
   {
     "path": ".github",
-    "blob_href": "https://github.com/longtimex/agent-bot/blob/d340a256b2ea389c29dedc8be5e5db9bf449d354/.github",
+    "blob_href": "https://github.com/longtimex/agent-bot/blob/081e3326ab6c04fb18e13dd20141dea42255920b/.github",
     "start_line": 132,
     "start_column": null,
     "end_line": 132,
@@ -13,26 +13,14 @@
   },
   {
     "path": ".github",
-    "blob_href": "https://github.com/longtimex/agent-bot/blob/d340a256b2ea389c29dedc8be5e5db9bf449d354/.github",
-    "start_line": 101,
+    "blob_href": "https://github.com/longtimex/agent-bot/blob/081e3326ab6c04fb18e13dd20141dea42255920b/.github",
+    "start_line": 137,
     "start_column": null,
-    "end_line": 101,
+    "end_line": 137,
     "end_column": null,
     "annotation_level": "failure",
     "title": "",
     "message": "Process completed with exit code 1.",
-    "raw_details": ""
-  },
-  {
-    "path": ".github",
-    "blob_href": "https://github.com/longtimex/agent-bot/blob/d340a256b2ea389c29dedc8be5e5db9bf449d354/.github",
-    "start_line": 100,
-    "start_column": null,
-    "end_line": 100,
-    "end_column": null,
-    "annotation_level": "failure",
-    "title": "build",
-    "message": "e: file:///home/runner/work/***/***/android/app/src/main/java/com/agentbot/app/ui/BrowserScreen.kt:318:48 None of the following candidates is applicable:",
     "raw_details": ""
   }
 ]
