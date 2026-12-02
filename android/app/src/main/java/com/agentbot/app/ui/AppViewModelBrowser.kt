@@ -53,6 +53,10 @@ internal class BrowserUiState {
     var profiles by mutableStateOf<List<BrowserProfileInfo>>(emptyList())
     var profileDialogOpen by mutableStateOf(false)
     var profileBusy by mutableStateOf(false)
+    /** Viewer magnification: 1x, 1.5x or 2x. Only the picture scales; the viewport does not. */
+    var zoom by mutableStateOf(1f)
+    /** Frame rate in force before a drag raised it, so it can be restored on release. */
+    var fpsBeforeDrag: Int? = null
     var streamJob: Job? = null
     var gen: Int = 0
 }
@@ -221,6 +225,61 @@ fun AppViewModel.detachBrowserViewer() {
 }
 
 /** Explicit hand-off: entering the viewer never steals control from an Agent by itself. */
+/** Hands the lease back so the Agent can drive again; the App keeps watching. */
+fun AppViewModel.releaseBrowserControl() {
+    val session = browserState.session ?: return
+    val gen = browserState.gen
+    viewModelScope.launch {
+        try {
+            val released = api.releaseBrowserControl(conn(), session.id)
+            if (gen == browserState.gen) browserState.session = released
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Exception) {
+            if (gen == browserState.gen) browserState.error = "交还控制权失败：${err.message}"
+        }
+    }
+}
+
+/**
+ * A slow capture rate makes a drag feel dead: the page moves, but the next picture is up to a
+ * fifth of a second away. Raise it while the finger is down, restore afterwards.
+ */
+fun AppViewModel.beginBrowserDrag() {
+    val session = browserState.session ?: return
+    if (session.fps >= 10 || browserState.fpsBeforeDrag != null) return
+    browserState.fpsBeforeDrag = session.fps
+    val gen = browserState.gen
+    viewModelScope.launch {
+        runCatching { api.setBrowserFrameRate(conn(), session.id, 10) }
+            .onSuccess { if (gen == browserState.gen) browserState.session = it }
+    }
+}
+
+fun AppViewModel.endBrowserDrag() {
+    val restore = browserState.fpsBeforeDrag ?: return
+    browserState.fpsBeforeDrag = null
+    val session = browserState.session ?: return
+    val gen = browserState.gen
+    viewModelScope.launch {
+        runCatching { api.setBrowserFrameRate(conn(), session.id, restore) }
+            .onSuccess { if (gen == browserState.gen) browserState.session = it }
+    }
+}
+
+/** Pinch zoom writes a continuous value; the button cycles the same field. */
+fun AppViewModel.setBrowserZoom(value: Float) {
+    browserState.zoom = value.coerceIn(1f, 2.5f)
+}
+
+fun AppViewModel.cycleBrowserZoom() {
+    browserState.zoom = when (browserState.zoom) {
+        1f -> 1.5f
+        1.5f -> 2f
+        else -> 1f
+    }
+}
+
 fun AppViewModel.takeBrowserControl() {
     val session = browserState.session ?: return
     if (session.control == "user" || browserState.busy) return
@@ -273,12 +332,12 @@ fun AppViewModel.navigateBrowser(url: String) {
     }
 }
 
-fun AppViewModel.browserClick(x: Float, y: Float) {
+fun AppViewModel.browserClick(x: Float, y: Float, button: String = "left") {
     val session = browserState.session ?: return
     val gen = browserState.gen
     viewModelScope.launch {
         try {
-            val updated = api.clickBrowser(conn(), session.id, x, y)
+            val updated = api.clickBrowser(conn(), session.id, x, y, button)
             if (gen == browserState.gen) {
                 browserState.session = updated
                 val cleaned = cleanBrowserUrl(updated.url)

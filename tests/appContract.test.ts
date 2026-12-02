@@ -325,6 +325,11 @@ async function runContract(encKey?: Buffer): Promise<string[]> {
       await call({ name: "clearQueue → POST /queue/clear", method: "POST", path: "/queue/clear" })
 
       // ---- server-side browser viewer ----
+      // A viewer that was never opened answers {"browser": null}. The App must read that as "no
+      // session" and go on to create one — a JsonNull decoded as an object throws instead.
+      const emptyViewer = await call({ name: "currentBrowser (no session) → GET /browser", method: "GET", path: "/browser" })
+      assert.equal(emptyViewer?.browser, null, "an empty viewer must answer browser: null")
+
       const browserStarted = await call({
         name: "startBrowser → POST /browser",
         method: "POST",

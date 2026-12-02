@@ -1,10 +1,18 @@
 package com.agentbot.app.ui
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlinx.coroutines.delay
 import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -65,6 +73,7 @@ import com.agentbot.app.ui.theme.SurfaceHigh
 import com.agentbot.app.ui.theme.TextSecondary
 import com.agentbot.app.ui.theme.TextTertiary
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
 
 /** Server-side Chromium viewer with multi-tab strip, encrypted profiles, proxy status, and DOM reader. */
@@ -78,12 +87,34 @@ fun BrowserScreen(vm: AppViewModel) {
     val hasSession = session != null
     val control = session?.control ?: "user"
     val canControl = hasSession && control == "user"
+    val zoom = vm.browserState.zoom
+    // A finger-sized ring where the tap landed: the server round trip means the page reacts
+    // hundreds of milliseconds later, and without this the tap looks lost
+    // The picture pans locally as the finger moves; the server's scroll catches up a frame later.
+    // pendingPan is what we have already asked for, so that only the confirmed part is unwound
+    // when a fresh frame arrives — otherwise the page would jump twice.
+    var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    var pendingPan by remember { mutableStateOf(Offset.Zero) }
+    var tapAt by remember { mutableStateOf<Offset?>(null) }
+    val tapAlpha = animateFloatAsState(if (tapAt != null) 1f else 0f, tween(180), label = "tap")
 
     LaunchedEffect(Unit) { vm.ensureBrowserAttached() }
     LaunchedEffect(vm.browserUrl, urlFocused) {
         if (!urlFocused) urlDraft = vm.browserUrl
     }
     DisposableEffect(Unit) { onDispose { vm.detachBrowserViewer() } }
+    LaunchedEffect(frame) {
+        if (pendingPan != Offset.Zero) {
+            dragOffset -= pendingPan
+            pendingPan = Offset.Zero
+        }
+    }
+    LaunchedEffect(tapAt) {
+        if (tapAt != null) {
+            delay(200)
+            tapAt = null
+        }
+    }
 
     val badges = buildList {
         session?.profile?.let { add("登录态:$it") }
@@ -149,6 +180,14 @@ fun BrowserScreen(vm: AppViewModel) {
                 enabled = hasSession,
                 onClick = { vm.cycleBrowserFrameRate() },
             )
+            QuietButton(
+                text = "${zoom}x",
+                enabled = hasSession,
+                onClick = { vm.cycleBrowserZoom() },
+            )
+            if (hasSession && canControl) {
+                QuietButton(text = "交还", onClick = { vm.releaseBrowserControl() })
+            }
             AppIconButton(
                 Icons.Filled.Close,
                 "关闭浏览器",
@@ -211,14 +250,32 @@ fun BrowserScreen(vm: AppViewModel) {
                 .padding(horizontal = AppSpacing.screen, vertical = 6.dp)
                 .background(SurfaceHigh, RoundedCornerShape(12.dp))
                 .onSizeChanged { viewportSize = it }
-                .pointerInput(frame, viewport, viewportSize, canControl) {
+                // `frame` must not key these: it changes 5-10 times a second, and every change
+                // tears down the detector mid-gesture — which is what made dragging feel stuck
+                .pointerInput(viewport, viewportSize, canControl, zoom) {
                     if (canControl) {
-                        detectTapGestures { point ->
-                            mapBrowserPoint(point, viewportSize, viewport)?.let { vm.browserClick(it.first, it.second) }
-                        }
+                        detectTapGestures(
+                            onTap = { point ->
+                                mapBrowserPoint(unzoom(point, viewportSize, zoom) - dragOffset, viewportSize, viewport)
+                                    ?.let {
+                                        tapAt = point
+                                        vm.browserClick(it.first, it.second)
+                                    }
+                            },
+                            onLongPress = { point ->
+                                mapBrowserPoint(unzoom(point, viewportSize, zoom) - dragOffset, viewportSize, viewport)
+                                    ?.let {
+                                        tapAt = point
+                                        vm.browserClick(it.first, it.second, "right")
+                                    }
+                            },
+                        )
                     }
                 }
-                .pointerInput(frame, viewport, viewportSize, canControl) {
+                // One gesture loop for both pan and pinch: two separate detectors would fight
+                // over the same pointers. Nothing is consumed until the finger passes the touch
+                // slop, so a plain tap still reaches detectTapGestures above.
+                .pointerInput(viewport, viewportSize, canControl) {
                     if (canControl) {
                         var accX = 0f
                         var accY = 0f
@@ -227,28 +284,54 @@ fun BrowserScreen(vm: AppViewModel) {
                             val scale = browserScale(viewportSize, viewport) ?: return
                             if (!force && abs(accX) < 36f && abs(accY) < 36f) return
                             if (abs(accX) <= 4f && abs(accY) <= 4f) return
-                            vm.browserScroll(-accX / scale, -accY / scale)
+                            vm.browserScroll(-accX / (scale * vm.browserState.zoom), -accY / (scale * vm.browserState.zoom))
+                            pendingPan += Offset(accX, accY)
                             accX = 0f
                             accY = 0f
                             lastFlushMs = SystemClock.uptimeMillis()
                         }
-                        detectDragGestures(
-                            onDragEnd = {
-                                flush(force = true)
-                                accX = 0f
-                                accY = 0f
-                            },
-                            onDragCancel = {
-                                accX = 0f
-                                accY = 0f
-                            },
-                        ) { change, drag ->
-                            change.consume()
-                            accX += drag.x
-                            accY += drag.y
-                            if (SystemClock.uptimeMillis() - lastFlushMs >= 120L) {
-                                flush(force = false)
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var moved = false
+                            var pinched = false
+                            var startZoom = vm.browserState.zoom
+                            var accumulatedZoom = 1f
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.count { it.pressed }
+                                if (pressed == 0) break
+                                val gestureZoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                if (pressed >= 2 && gestureZoom != 1f) {
+                                    if (!moved) {
+                                        vm.beginBrowserDrag()
+                                        moved = true
+                                    }
+                                    pinched = true
+                                    accumulatedZoom *= gestureZoom
+                                    vm.setBrowserZoom(startZoom * accumulatedZoom)
+                                    event.changes.forEach { it.consume() }
+                                    continue
+                                }
+                                if (!moved && pan.getDistance() <= viewConfiguration.touchSlop) continue
+                                if (!moved) {
+                                    vm.beginBrowserDrag()
+                                    moved = true
+                                }
+                                accX += pan.x
+                                accY += pan.y
+                                val limit = max(viewportSize.height.toFloat(), 240f) * 0.9f
+                                dragOffset = Offset(
+                                    (dragOffset.x + pan.x).coerceIn(-limit, limit),
+                                    (dragOffset.y + pan.y).coerceIn(-limit, limit),
+                                )
+                                event.changes.forEach { it.consume() }
+                                if (SystemClock.uptimeMillis() - lastFlushMs >= 120L) flush(force = false)
                             }
+                            if (moved && !pinched) flush(force = true)
+                            accX = 0f
+                            accY = 0f
+                            if (moved) vm.endBrowserDrag()
                         }
                     }
                 },
@@ -258,9 +341,29 @@ fun BrowserScreen(vm: AppViewModel) {
                 Image(
                     bitmap = frame,
                     contentDescription = "浏览器画面",
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().graphicsLayer(
+                        scaleX = zoom,
+                        scaleY = zoom,
+                        translationX = dragOffset.x,
+                        translationY = dragOffset.y,
+                    ),
                     contentScale = ContentScale.Fit,
                 )
+                tapAt?.let { mark ->
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.30f * tapAlpha.value),
+                            radius = 26f,
+                            center = mark,
+                        )
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.55f * tapAlpha.value),
+                            radius = 26f,
+                            center = mark,
+                            style = Stroke(width = 2f),
+                        )
+                    }
+                }
             } else if (!hasSession && !vm.browserBusy) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -678,6 +781,17 @@ private fun browserScale(canvas: IntSize, viewport: BrowserViewport): Float? {
     if (canvas.width <= 0 || canvas.height <= 0 || viewport.width <= 0 || viewport.height <= 0) return null
     val scale = min(canvas.width.toFloat() / viewport.width, canvas.height.toFloat() / viewport.height)
     return scale.takeIf { it > 0f }
+}
+
+/**
+ * `graphicsLayer` scales around the element centre without changing layout, so a touch has to be
+ * folded back through the same centre before it can be mapped onto the fixed viewport.
+ */
+private fun unzoom(point: Offset, size: IntSize, zoom: Float): Offset {
+    if (zoom == 1f || size.width <= 0 || size.height <= 0) return point
+    val cx = size.width / 2f
+    val cy = size.height / 2f
+    return Offset((point.x - cx) / zoom + cx, (point.y - cy) / zoom + cy)
 }
 
 /** Maps a touch in the scaled image back to the server's fixed viewport. */

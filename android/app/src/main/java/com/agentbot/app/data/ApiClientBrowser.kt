@@ -5,6 +5,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -27,8 +28,14 @@ private fun controlledBrowserBody(body: JsonObject): JsonObject =
 private suspend fun ApiClient.browserInput(connection: Connection, id: String, body: JsonObject): BrowserSession =
     browserFrom(send(connection, "POST", "/browser/$id/input", controlledBrowserBody(body))["browser"])
 
-suspend fun ApiClient.currentBrowser(connection: Connection): BrowserSession? =
-    getBody(connection, "/browser")["browser"]?.jsonObject?.let { browserFrom(it) }
+suspend fun ApiClient.currentBrowser(connection: Connection): BrowserSession? {
+    // No session is answered as {"browser": null}, and a JsonNull is a value, not an absent key:
+    // `?.jsonObject` does not short-circuit on it and throws instead. Only a missing key is a
+    // protocol error, so null maps to "no session" and openBrowser can go on to create one.
+    val element = getBody(connection, "/browser")["browser"]
+    if (element == null || element is JsonNull) return null
+    return browserFrom(element)
+}
 
 suspend fun ApiClient.startBrowser(
     connection: Connection,
@@ -66,12 +73,18 @@ suspend fun ApiClient.deleteBrowserProfile(connection: Connection, name: String)
 suspend fun ApiClient.navigateBrowser(connection: Connection, id: String, url: String): BrowserSession =
     browserFrom(send(connection, "POST", "/browser/$id/navigate", controlledBrowserBody(buildJsonObject { put("url", url) }))["browser"])
 
-suspend fun ApiClient.clickBrowser(connection: Connection, id: String, x: Float, y: Float): BrowserSession =
+suspend fun ApiClient.clickBrowser(
+    connection: Connection,
+    id: String,
+    x: Float,
+    y: Float,
+    button: String = "left",
+): BrowserSession =
     browserInput(connection, id, buildJsonObject {
         put("type", "click")
         put("x", x)
         put("y", y)
-        put("button", "left")
+        put("button", button)
     })
 
 suspend fun ApiClient.clickBrowserElement(connection: Connection, id: String, index: Int): BrowserSession =
@@ -127,6 +140,10 @@ suspend fun ApiClient.browserReload(connection: Connection, id: String): Browser
 
 suspend fun ApiClient.claimBrowserControl(connection: Connection, id: String): BrowserSession =
     browserFrom(send(connection, "POST", "/browser/$id/control", buildJsonObject { put("control", "user") })["browser"])
+
+/** Hands the lease back to the Agent; the App goes read-only until it claims again. */
+suspend fun ApiClient.releaseBrowserControl(connection: Connection, id: String): BrowserSession =
+    browserFrom(send(connection, "POST", "/browser/$id/control", buildJsonObject { put("control", "agent") })["browser"])
 
 suspend fun ApiClient.setBrowserFrameRate(connection: Connection, id: String, fps: Int): BrowserSession =
     browserFrom(send(connection, "POST", "/browser/$id/frame-rate", buildJsonObject { put("fps", fps) })["browser"])
