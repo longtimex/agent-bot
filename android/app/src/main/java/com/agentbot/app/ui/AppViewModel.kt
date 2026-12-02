@@ -1196,7 +1196,6 @@ class AppViewModel(
             settings.baseUrl = candidate.baseUrl
             settings.token = candidate.token
             settings.encKey = candidate.encKey.orEmpty()
-            resetBrowserState()
             configured = true
             health = probedHealth
             session = probedSession
@@ -1347,7 +1346,8 @@ class AppViewModel(
                 refreshLogsQuietly()
             }
             Screen.Settings -> refreshAndroidReleaseQuietly()
-            Screen.Browser -> ensureBrowserAttached()
+            // The browser viewer is not wired yet; nothing to attach
+            Screen.Browser -> Unit
             else -> Unit
         }
     }

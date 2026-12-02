@@ -1,10 +1,22 @@
 [
   {
     "path": ".github",
-    "blob_href": "https://github.com/longtimex/agent-bot/blob/a697854d6e04889b260ecde296dc0e3fe208add7/.github",
-    "start_line": 8470,
+    "blob_href": "https://github.com/longtimex/agent-bot/blob/acacbc0f77e39070e8296b6cb195e7ec6ff6a90a/.github",
+    "start_line": 132,
     "start_column": null,
-    "end_line": 8470,
+    "end_line": 132,
+    "end_column": null,
+    "annotation_level": "notice",
+    "title": "Out-of-date Gradle version",
+    "message": "Gradle 8.9 is out of date: consider updating to the latest Gradle version. See https://docs.gradle.org/current/userguide/feature_lifecycle.html#eol_support",
+    "raw_details": ""
+  },
+  {
+    "path": ".github",
+    "blob_href": "https://github.com/longtimex/agent-bot/blob/acacbc0f77e39070e8296b6cb195e7ec6ff6a90a/.github",
+    "start_line": 99,
+    "start_column": null,
+    "end_line": 99,
     "end_column": null,
     "annotation_level": "failure",
     "title": "",
@@ -13,14 +25,26 @@
   },
   {
     "path": ".github",
-    "blob_href": "https://github.com/longtimex/agent-bot/blob/a697854d6e04889b260ecde296dc0e3fe208add7/.github",
-    "start_line": 8469,
+    "blob_href": "https://github.com/longtimex/agent-bot/blob/acacbc0f77e39070e8296b6cb195e7ec6ff6a90a/.github",
+    "start_line": 98,
     "start_column": null,
-    "end_line": 8469,
+    "end_line": 98,
     "end_column": null,
     "annotation_level": "failure",
-    "title": "failing test",
-    "message": "not ok 460 - the App only calls ViewModel members that exist",
+    "title": "build",
+    "message": "e: file:///home/runner/work/***/***/android/app/src/main/java/com/agentbot/app/ui/AppViewModel.kt:1350:31 Unresolved reference 'ensureBrowserAttached'.",
+    "raw_details": ""
+  },
+  {
+    "path": ".github",
+    "blob_href": "https://github.com/longtimex/agent-bot/blob/acacbc0f77e39070e8296b6cb195e7ec6ff6a90a/.github",
+    "start_line": 97,
+    "start_column": null,
+    "end_line": 97,
+    "end_column": null,
+    "annotation_level": "failure",
+    "title": "build",
+    "message": "e: file:///home/runner/work/***/***/android/app/src/main/java/com/agentbot/app/ui/AppViewModel.kt:1199:13 Unresolved reference 'resetBrowserState'.",
     "raw_details": ""
   }
 ]
