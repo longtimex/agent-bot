@@ -154,7 +154,6 @@ fun AppDrawer(
                 ) { onNavigate(Screen.Queue) }
 
                 DrawerSection("自动化")
-                DrawerItem(Icons.Filled.Public, "浏览器", current is Screen.Browser) { onNavigate(Screen.Browser) }
                 DrawerItem(Icons.Filled.Notifications, "提醒", current is Screen.Reminders) { onNavigate(Screen.Reminders) }
                 DrawerItem(Icons.Filled.Schedule, "定时任务", current is Screen.Schedules) { onNavigate(Screen.Schedules) }
                 DrawerItem(

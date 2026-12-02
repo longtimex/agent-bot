@@ -170,8 +170,6 @@ class AppViewModel(
     /** Server-wide emergency stop. A frozen server rejects new tasks until explicitly thawed. */
     var freezeState by mutableStateOf(FreezeStatus())
         internal set
-    /** Server-side browser viewer state; behaviour lives in AppViewModelBrowser.kt. */
-    internal val browserState = BrowserUiState()
 
     /** When true, the next chat message is submitted as an OpenCode-only read-only preview. */
     var dryRunNext by mutableStateOf(false)

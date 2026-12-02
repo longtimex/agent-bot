@@ -258,15 +258,16 @@ object LocalStore {
         if (messages.isEmpty()) return
         val stored = messages.map {
             StoredMessage(
-                it.role.ordinal,
-                it.text,
-                it.taskId,
-                it.status,
-                it.errorCode,
-                it.engineNote,
-                it.at,
-                it.media,
-                it.attachments,
+                role = it.role.ordinal,
+                text = it.text,
+                taskId = it.taskId,
+                status = it.status,
+                errorCode = it.errorCode,
+                engineNote = it.engineNote,
+                dryRun = it.dryRun,
+                at = it.at,
+                media = it.media,
+                attachments = it.attachments,
                 localId = it.localId,
             )
         }

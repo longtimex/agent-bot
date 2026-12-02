@@ -40,7 +40,6 @@ import com.agentbot.app.ui.AppDrawer
 import com.agentbot.app.ui.AppViewModel
 import com.agentbot.app.ui.AppVisibility
 import com.agentbot.app.ui.ApprovalsScreen
-import com.agentbot.app.ui.BrowserScreen
 import com.agentbot.app.ui.CcScreen
 import com.agentbot.app.ui.ChatScreen
 import com.agentbot.app.ui.ConfigScreen
@@ -236,7 +235,9 @@ class MainActivity : ComponentActivity() {
                                     Screen.Config -> ConfigScreen(vm)
                                     Screen.Status -> StatusScreen(vm)
                                     Screen.Help -> HelpScreen(vm)
-                                    Screen.Browser -> BrowserScreen(vm)
+                                    // The browser UI and its ApiClient methods are still being
+                                    // written; the route stays so navigation does not crash
+                                    Screen.Browser -> {}
                                     Screen.Settings -> SettingsScreen(vm, settings)
                                 }
                             }
