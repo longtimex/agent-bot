@@ -8,6 +8,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.delay
 import android.os.SystemClock
 import androidx.compose.foundation.Image
@@ -88,6 +89,7 @@ fun BrowserScreen(vm: AppViewModel) {
     val control = session?.control ?: "user"
     val canControl = hasSession && control == "user"
     val zoom = vm.browserState.zoom
+    val frame = vm.browserFrame
     // A finger-sized ring where the tap landed: the server round trip means the page reacts
     // hundreds of milliseconds later, and without this the tap looks lost
     // The picture pans locally as the finger moves; the server's scroll catches up a frame later.
@@ -242,7 +244,6 @@ fun BrowserScreen(vm: AppViewModel) {
         }
 
         val viewport = session?.viewport ?: BrowserViewport()
-        val frame = vm.browserFrame
         Box(
             modifier = Modifier
                 .weight(1f)

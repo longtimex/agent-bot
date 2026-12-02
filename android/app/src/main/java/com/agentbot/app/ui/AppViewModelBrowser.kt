@@ -24,6 +24,7 @@ import com.agentbot.app.data.clickBrowser
 import com.agentbot.app.data.clickBrowserElement
 import com.agentbot.app.data.closeBrowser
 import com.agentbot.app.data.currentBrowser
+import com.agentbot.app.data.releaseBrowserControl
 import com.agentbot.app.data.deleteBrowserProfile
 import com.agentbot.app.data.fillBrowserElement
 import com.agentbot.app.data.keyBrowser

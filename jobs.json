@@ -2,21 +2,21 @@
   "total_count": 2,
   "jobs": [
     {
-      "id": 143268468887,
-      "run_id": 46825210304,
+      "id": 143302067645,
+      "run_id": 46835280656,
       "workflow_name": "Publish Android APK",
-      "head_branch": "android-v1.4.5",
-      "run_url": "https://api.github.com/repos/longtimex/agent-bot/actions/runs/46825210304",
+      "head_branch": "android-v1.4.6",
+      "run_url": "https://api.github.com/repos/longtimex/agent-bot/actions/runs/46835280656",
       "run_attempt": 1,
-      "node_id": "CR_kwDOVaqppc8AAAAhW3dYlw",
-      "head_sha": "081e3326ab6c04fb18e13dd20141dea42255920b",
-      "url": "https://api.github.com/repos/longtimex/agent-bot/actions/jobs/143268468887",
-      "html_url": "https://github.com/longtimex/agent-bot/actions/runs/46825210304/job/143268468887",
+      "node_id": "CR_kwDOVaqppc8AAAAhXXgFvQ",
+      "head_sha": "320984ad532bdf1a6a0ac1607dde064e761eb8d7",
+      "url": "https://api.github.com/repos/longtimex/agent-bot/actions/jobs/143302067645",
+      "html_url": "https://github.com/longtimex/agent-bot/actions/runs/46835280656/job/143302067645",
       "status": "completed",
       "conclusion": "success",
-      "created_at": "2026-12-02T06:30:45Z",
-      "started_at": "2026-12-02T06:30:47Z",
-      "completed_at": "2026-12-02T06:33:32Z",
+      "created_at": "2026-12-02T07:45:30Z",
+      "started_at": "2026-12-02T07:45:33Z",
+      "completed_at": "2026-12-02T07:48:22Z",
       "name": "Check project before publishing",
       "steps": [
         {
@@ -24,308 +24,308 @@
           "status": "completed",
           "conclusion": "success",
           "number": 1,
-          "started_at": "2026-12-02T06:30:48Z",
-          "completed_at": "2026-12-02T06:30:49Z"
+          "started_at": "2026-12-02T07:45:34Z",
+          "completed_at": "2026-12-02T07:45:35Z"
         },
         {
           "name": "Run actions/checkout@v7",
           "status": "completed",
           "conclusion": "success",
           "number": 2,
-          "started_at": "2026-12-02T06:30:49Z",
-          "completed_at": "2026-12-02T06:30:51Z"
+          "started_at": "2026-12-02T07:45:35Z",
+          "completed_at": "2026-12-02T07:45:36Z"
         },
         {
           "name": "Run actions/setup-node@v7",
           "status": "completed",
           "conclusion": "success",
           "number": 3,
-          "started_at": "2026-12-02T06:30:51Z",
-          "completed_at": "2026-12-02T06:30:53Z"
+          "started_at": "2026-12-02T07:45:36Z",
+          "completed_at": "2026-12-02T07:45:39Z"
         },
         {
           "name": "Install dependencies",
           "status": "completed",
           "conclusion": "success",
           "number": 4,
-          "started_at": "2026-12-02T06:30:53Z",
-          "completed_at": "2026-12-02T06:30:56Z"
+          "started_at": "2026-12-02T07:45:39Z",
+          "completed_at": "2026-12-02T07:45:42Z"
         },
         {
           "name": "Android source checks",
           "status": "completed",
           "conclusion": "success",
           "number": 5,
-          "started_at": "2026-12-02T06:30:56Z",
-          "completed_at": "2026-12-02T06:30:56Z"
+          "started_at": "2026-12-02T07:45:42Z",
+          "completed_at": "2026-12-02T07:45:43Z"
         },
         {
           "name": "Agent docs are current",
           "status": "completed",
           "conclusion": "success",
           "number": 6,
-          "started_at": "2026-12-02T06:30:56Z",
-          "completed_at": "2026-12-02T06:30:56Z"
+          "started_at": "2026-12-02T07:45:43Z",
+          "completed_at": "2026-12-02T07:45:43Z"
         },
         {
           "name": "Lint",
           "status": "completed",
           "conclusion": "success",
           "number": 7,
-          "started_at": "2026-12-02T06:30:56Z",
-          "completed_at": "2026-12-02T06:30:57Z"
+          "started_at": "2026-12-02T07:45:43Z",
+          "completed_at": "2026-12-02T07:45:43Z"
         },
         {
           "name": "File size budgets",
           "status": "completed",
           "conclusion": "success",
           "number": 8,
-          "started_at": "2026-12-02T06:30:57Z",
-          "completed_at": "2026-12-02T06:30:57Z"
+          "started_at": "2026-12-02T07:45:43Z",
+          "completed_at": "2026-12-02T07:45:43Z"
         },
         {
           "name": "Unused code",
           "status": "completed",
           "conclusion": "success",
           "number": 9,
-          "started_at": "2026-12-02T06:30:57Z",
-          "completed_at": "2026-12-02T06:30:58Z"
+          "started_at": "2026-12-02T07:45:43Z",
+          "completed_at": "2026-12-02T07:45:44Z"
         },
         {
           "name": "Typecheck",
           "status": "completed",
           "conclusion": "success",
           "number": 10,
-          "started_at": "2026-12-02T06:30:58Z",
-          "completed_at": "2026-12-02T06:31:05Z"
+          "started_at": "2026-12-02T07:45:44Z",
+          "completed_at": "2026-12-02T07:45:49Z"
         },
         {
           "name": "Typecheck tests",
           "status": "completed",
           "conclusion": "success",
           "number": 11,
-          "started_at": "2026-12-02T06:31:05Z",
-          "completed_at": "2026-12-02T06:31:14Z"
+          "started_at": "2026-12-02T07:45:49Z",
+          "completed_at": "2026-12-02T07:45:56Z"
         },
         {
           "name": "Tests",
           "status": "completed",
           "conclusion": "success",
           "number": 12,
-          "started_at": "2026-12-02T06:31:14Z",
-          "completed_at": "2026-12-02T06:33:22Z"
+          "started_at": "2026-12-02T07:45:56Z",
+          "completed_at": "2026-12-02T07:48:13Z"
         },
         {
           "name": "Build",
           "status": "completed",
           "conclusion": "success",
           "number": 13,
-          "started_at": "2026-12-02T06:33:22Z",
-          "completed_at": "2026-12-02T06:33:29Z"
+          "started_at": "2026-12-02T07:48:13Z",
+          "completed_at": "2026-12-02T07:48:19Z"
         },
         {
           "name": "Post Run actions/setup-node@v7",
           "status": "completed",
           "conclusion": "success",
           "number": 25,
-          "started_at": "2026-12-02T06:33:29Z",
-          "completed_at": "2026-12-02T06:33:29Z"
+          "started_at": "2026-12-02T07:48:19Z",
+          "completed_at": "2026-12-02T07:48:19Z"
         },
         {
           "name": "Post Run actions/checkout@v7",
           "status": "completed",
           "conclusion": "success",
           "number": 26,
-          "started_at": "2026-12-02T06:33:29Z",
-          "completed_at": "2026-12-02T06:33:30Z"
+          "started_at": "2026-12-02T07:48:19Z",
+          "completed_at": "2026-12-02T07:48:19Z"
         },
         {
           "name": "Complete job",
           "status": "completed",
           "conclusion": "success",
           "number": 27,
-          "started_at": "2026-12-02T06:33:30Z",
-          "completed_at": "2026-12-02T06:33:30Z"
+          "started_at": "2026-12-02T07:48:19Z",
+          "completed_at": "2026-12-02T07:48:19Z"
         }
       ],
-      "check_run_url": "https://api.github.com/repos/longtimex/agent-bot/check-runs/143268468887",
+      "check_run_url": "https://api.github.com/repos/longtimex/agent-bot/check-runs/143302067645",
       "labels": [
         "ubuntu-24.04"
       ],
-      "runner_id": 1000000694,
-      "runner_name": "GitHub Actions 1000000694",
+      "runner_id": 1000000708,
+      "runner_name": "GitHub Actions 1000000708",
       "runner_group_id": 0,
       "runner_group_name": "GitHub Actions"
     },
     {
-      "id": 143269704453,
-      "run_id": 46825210304,
+      "id": 143303410115,
+      "run_id": 46835280656,
       "workflow_name": "Publish Android APK",
-      "head_branch": "android-v1.4.5",
-      "run_url": "https://api.github.com/repos/longtimex/agent-bot/actions/runs/46825210304",
+      "head_branch": "android-v1.4.6",
+      "run_url": "https://api.github.com/repos/longtimex/agent-bot/actions/runs/46835280656",
       "run_attempt": 1,
-      "node_id": "CR_kwDOVaqppc8AAAAhW4ozBQ",
-      "head_sha": "081e3326ab6c04fb18e13dd20141dea42255920b",
-      "url": "https://api.github.com/repos/longtimex/agent-bot/actions/jobs/143269704453",
-      "html_url": "https://github.com/longtimex/agent-bot/actions/runs/46825210304/job/143269704453",
+      "node_id": "CR_kwDOVaqppc8AAAAhXYyBww",
+      "head_sha": "320984ad532bdf1a6a0ac1607dde064e761eb8d7",
+      "url": "https://api.github.com/repos/longtimex/agent-bot/actions/jobs/143303410115",
+      "html_url": "https://github.com/longtimex/agent-bot/actions/runs/46835280656/job/143303410115",
       "status": "completed",
       "conclusion": "failure",
-      "created_at": "2026-12-02T06:33:32Z",
-      "started_at": "2026-12-02T06:33:34Z",
-      "completed_at": "2026-12-02T06:35:08Z",
-      "name": "Publish android-v1.4.5",
+      "created_at": "2026-12-02T07:48:22Z",
+      "started_at": "2026-12-02T07:48:24Z",
+      "completed_at": "2026-12-02T07:49:38Z",
+      "name": "Publish android-v1.4.6",
       "steps": [
         {
           "name": "Set up job",
           "status": "completed",
           "conclusion": "success",
           "number": 1,
-          "started_at": "2026-12-02T06:33:34Z",
-          "completed_at": "2026-12-02T06:33:37Z"
+          "started_at": "2026-12-02T07:48:25Z",
+          "completed_at": "2026-12-02T07:48:29Z"
         },
         {
           "name": "Run actions/checkout@v7",
           "status": "completed",
           "conclusion": "success",
           "number": 2,
-          "started_at": "2026-12-02T06:33:37Z",
-          "completed_at": "2026-12-02T06:33:41Z"
+          "started_at": "2026-12-02T07:48:29Z",
+          "completed_at": "2026-12-02T07:48:34Z"
         },
         {
           "name": "Check tag matches Android version",
           "status": "completed",
           "conclusion": "success",
           "number": 3,
-          "started_at": "2026-12-02T06:33:41Z",
-          "completed_at": "2026-12-02T06:33:42Z"
+          "started_at": "2026-12-02T07:48:34Z",
+          "completed_at": "2026-12-02T07:48:34Z"
         },
         {
           "name": "Set up JDK 17",
           "status": "completed",
           "conclusion": "success",
           "number": 4,
-          "started_at": "2026-12-02T06:33:42Z",
-          "completed_at": "2026-12-02T06:33:42Z"
+          "started_at": "2026-12-02T07:48:34Z",
+          "completed_at": "2026-12-02T07:48:34Z"
         },
         {
           "name": "Set up Android SDK",
           "status": "completed",
           "conclusion": "success",
           "number": 5,
-          "started_at": "2026-12-02T06:33:42Z",
-          "completed_at": "2026-12-02T06:33:53Z"
+          "started_at": "2026-12-02T07:48:34Z",
+          "completed_at": "2026-12-02T07:48:46Z"
         },
         {
           "name": "Install Android SDK packages",
           "status": "completed",
           "conclusion": "success",
           "number": 6,
-          "started_at": "2026-12-02T06:33:53Z",
-          "completed_at": "2026-12-02T06:33:55Z"
+          "started_at": "2026-12-02T07:48:46Z",
+          "completed_at": "2026-12-02T07:48:49Z"
         },
         {
           "name": "Set up Gradle 8.9",
           "status": "completed",
           "conclusion": "success",
           "number": 7,
-          "started_at": "2026-12-02T06:33:55Z",
-          "completed_at": "2026-12-02T06:34:04Z"
+          "started_at": "2026-12-02T07:48:49Z",
+          "completed_at": "2026-12-02T07:49:04Z"
         },
         {
           "name": "Decode release keystore",
           "status": "completed",
           "conclusion": "success",
           "number": 8,
-          "started_at": "2026-12-02T06:34:04Z",
-          "completed_at": "2026-12-02T06:34:04Z"
+          "started_at": "2026-12-02T07:49:04Z",
+          "completed_at": "2026-12-02T07:49:04Z"
         },
         {
           "name": "Check signing secrets",
           "status": "completed",
           "conclusion": "success",
           "number": 9,
-          "started_at": "2026-12-02T06:34:04Z",
-          "completed_at": "2026-12-02T06:34:04Z"
+          "started_at": "2026-12-02T07:49:04Z",
+          "completed_at": "2026-12-02T07:49:04Z"
         },
         {
           "name": "Stamp version from tag",
           "status": "completed",
           "conclusion": "success",
           "number": 10,
-          "started_at": "2026-12-02T06:34:04Z",
-          "completed_at": "2026-12-02T06:34:04Z"
+          "started_at": "2026-12-02T07:49:04Z",
+          "completed_at": "2026-12-02T07:49:04Z"
         },
         {
           "name": "Build signed release APK",
           "status": "completed",
           "conclusion": "failure",
           "number": 11,
-          "started_at": "2026-12-02T06:34:04Z",
-          "completed_at": "2026-12-02T06:35:06Z"
+          "started_at": "2026-12-02T07:49:04Z",
+          "completed_at": "2026-12-02T07:49:34Z"
         },
         {
           "name": "Verify APK signature",
           "status": "completed",
           "conclusion": "skipped",
           "number": 12,
-          "started_at": "2026-12-02T06:35:06Z",
-          "completed_at": "2026-12-02T06:35:06Z"
+          "started_at": "2026-12-02T07:49:34Z",
+          "completed_at": "2026-12-02T07:49:34Z"
         },
         {
           "name": "Prepare release assets",
           "status": "completed",
           "conclusion": "skipped",
           "number": 13,
-          "started_at": "2026-12-02T06:35:06Z",
-          "completed_at": "2026-12-02T06:35:06Z"
+          "started_at": "2026-12-02T07:49:34Z",
+          "completed_at": "2026-12-02T07:49:34Z"
         },
         {
           "name": "Publish GitHub Release",
           "status": "completed",
           "conclusion": "skipped",
           "number": 14,
-          "started_at": "2026-12-02T06:35:06Z",
-          "completed_at": "2026-12-02T06:35:06Z"
+          "started_at": "2026-12-02T07:49:34Z",
+          "completed_at": "2026-12-02T07:49:34Z"
         },
         {
           "name": "Post Set up Gradle 8.9",
           "status": "completed",
           "conclusion": "success",
           "number": 26,
-          "started_at": "2026-12-02T06:35:06Z",
-          "completed_at": "2026-12-02T06:35:06Z"
+          "started_at": "2026-12-02T07:49:34Z",
+          "completed_at": "2026-12-02T07:49:34Z"
         },
         {
           "name": "Post Set up JDK 17",
           "status": "completed",
           "conclusion": "success",
           "number": 27,
-          "started_at": "2026-12-02T06:35:06Z",
-          "completed_at": "2026-12-02T06:35:06Z"
+          "started_at": "2026-12-02T07:49:34Z",
+          "completed_at": "2026-12-02T07:49:34Z"
         },
         {
           "name": "Post Run actions/checkout@v7",
           "status": "completed",
           "conclusion": "success",
           "number": 28,
-          "started_at": "2026-12-02T06:35:06Z",
-          "completed_at": "2026-12-02T06:35:07Z"
+          "started_at": "2026-12-02T07:49:34Z",
+          "completed_at": "2026-12-02T07:49:34Z"
         },
         {
           "name": "Complete job",
           "status": "completed",
           "conclusion": "success",
           "number": 29,
-          "started_at": "2026-12-02T06:35:07Z",
-          "completed_at": "2026-12-02T06:35:07Z"
+          "started_at": "2026-12-02T07:49:34Z",
+          "completed_at": "2026-12-02T07:49:34Z"
         }
       ],
-      "check_run_url": "https://api.github.com/repos/longtimex/agent-bot/check-runs/143269704453",
+      "check_run_url": "https://api.github.com/repos/longtimex/agent-bot/check-runs/143303410115",
       "labels": [
         "ubuntu-24.04"
       ],
-      "runner_id": 1000000695,
-      "runner_name": "GitHub Actions 1000000695",
+      "runner_id": 1000000709,
+      "runner_name": "GitHub Actions 1000000709",
       "runner_group_id": 0,
       "runner_group_name": "GitHub Actions"
     }
