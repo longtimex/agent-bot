@@ -170,6 +170,8 @@ class AppViewModel(
     /** Server-wide emergency stop. A frozen server rejects new tasks until explicitly thawed. */
     var freezeState by mutableStateOf(FreezeStatus())
         internal set
+    /** Server-side browser viewer state; behaviour lives in AppViewModelBrowser.kt. */
+    internal val browserState = BrowserUiState()
 
     /** When true, the next chat message is submitted as an OpenCode-only read-only preview. */
     var dryRunNext by mutableStateOf(false)
@@ -1196,6 +1198,7 @@ class AppViewModel(
             settings.baseUrl = candidate.baseUrl
             settings.token = candidate.token
             settings.encKey = candidate.encKey.orEmpty()
+            resetBrowserState()
             configured = true
             health = probedHealth
             session = probedSession
@@ -1346,8 +1349,7 @@ class AppViewModel(
                 refreshLogsQuietly()
             }
             Screen.Settings -> refreshAndroidReleaseQuietly()
-            // The browser viewer is not wired yet; nothing to attach
-            Screen.Browser -> Unit
+            Screen.Browser -> ensureBrowserAttached()
             else -> Unit
         }
     }

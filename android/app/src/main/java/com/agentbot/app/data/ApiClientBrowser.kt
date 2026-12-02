@@ -204,3 +204,30 @@ suspend fun ApiClient.streamBrowser(
         runOnce(request(connection, "GET", "/browser/$id/events"))
     }
 }
+
+/** Keyboard input: Enter, Tab, Escape, Backspace and the rest of the named keys. */
+suspend fun ApiClient.keyBrowser(connection: Connection, id: String, key: String): BrowserSession =
+    browserInput(connection, id, buildJsonObject {
+        put("type", "key")
+        put("key", key)
+    })
+
+/** Types into whatever holds focus. Prefer fillBrowserElement when the target is known. */
+suspend fun ApiClient.typeBrowser(connection: Connection, id: String, text: String): BrowserSession =
+    browserInput(connection, id, buildJsonObject {
+        put("type", "type")
+        put("text", text)
+    })
+
+/** Scrolls the page; the server clamps deltaY to ±5000. */
+suspend fun ApiClient.scrollBrowser(
+    connection: Connection,
+    id: String,
+    deltaX: Float,
+    deltaY: Float,
+): BrowserSession =
+    browserInput(connection, id, buildJsonObject {
+        put("type", "scroll")
+        put("deltaX", deltaX)
+        put("deltaY", deltaY)
+    })
