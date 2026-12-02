@@ -315,7 +315,10 @@ fun BrowserScreen(vm: AppViewModel) {
             QuietButton(text = "回车", enabled = canControl, onClick = { vm.browserKey("Enter") })
         }
         Surface(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.screen, bottom = 10.dp),
+            // No horizontal+bottom overload exists; only horizontal+vertical or all four sides
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = AppSpacing.screen, end = AppSpacing.screen, bottom = 10.dp),
             color = Color.Transparent,
         ) {
             Text(
