@@ -338,9 +338,13 @@ suspend fun ApiClient.streamBrowser(
                     return@coroutineScope true
                 }
                 val source = res.body?.source() ?: throw ApiException(500, "空的事件流")
-                while (true) {
+                // The stream ends at EOF or at the server's "closed" notice. Leaving the loop
+                // instead of returning from inside it gives `use` a Boolean value: a `while`
+                // loop is Unit, and `runOnce` is declared to return Boolean.
+                var closed = false
+                while (!closed) {
                     ensureActive()
-                    val line = source.readUtf8Line() ?: return@coroutineScope true
+                    val line = source.readUtf8Line() ?: break
                     if (!line.startsWith("data: ")) continue
                     val rawData = line.removePrefix("data: ")
                     val decoded = if (encrypted) decryptWithGuard(encKey!!, rawData) else rawData
@@ -351,9 +355,10 @@ suspend fun ApiClient.streamBrowser(
                     }
                     if (payload.containsKey("closed")) {
                         onClosed()
-                        return@coroutineScope true
+                        closed = true
                     }
                 }
+                true
             }
         } finally {
             frames.close()
