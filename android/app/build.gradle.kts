@@ -16,8 +16,8 @@ android {
         applicationId = "com.agentbot.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1004006
-        versionName = "1.4.6"
+        versionCode = 1004007
+        versionName = "1.4.7"
     }
 
     // Release signing is supplied by CI (or a local keystore.properties file).

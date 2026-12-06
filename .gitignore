@@ -26,3 +26,7 @@ android/.kotlin/
 android/build/
 android/app/build/
 /android/releases/
+
+# Release-check scratch output and the local task runner's workspace: neither is source
+rel.json
+.zwork/

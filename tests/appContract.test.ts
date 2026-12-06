@@ -153,6 +153,7 @@ function skipEncryption(path: string): boolean {
     segments.includes("events") ||
     segments.includes("media") ||
     segments.includes("export") ||
+    segments[segments.length - 1] === "screenshot" ||
     (segments.includes("android") && segments[segments.length - 1] === "apk") ||
     segments[segments.length - 1] === "backup"
   )
@@ -340,6 +341,7 @@ async function runContract(encKey?: Buffer): Promise<string[]> {
       })
       const browserId = String(view(browserStarted ?? {}, "browser").id)
       await call({ name: "currentBrowser → GET /browser", method: "GET", path: "/browser" })
+      await call({ name: "setBrowserViewport → POST /browser/:id/viewport", method: "POST", path: `/browser/${browserId}/viewport`, body: { width: 412, height: 780, dpr: 2, mobile: true }, model: "BrowserSession", at: "browser" })
       await call({ name: "navigateBrowser → POST /browser/:id/navigate", method: "POST", path: `/browser/${browserId}/navigate`, body: { url: "https://example.com/next", control: "user" }, model: "BrowserSession", at: "browser" })
       await call({ name: "saveBrowserProfile → POST /browser/:id/profile", method: "POST", path: `/browser/${browserId}/profile`, body: { name: "default", control: "user" }, model: "BrowserProfileSaveResult" })
       await call({ name: "browserProfiles → GET /browser/profiles", method: "GET", path: "/browser/profiles", model: "BrowserProfileInfo", at: "profiles[]" })
@@ -347,6 +349,13 @@ async function runContract(encKey?: Buffer): Promise<string[]> {
       await call({ name: "clickBrowser → POST /browser/:id/input", method: "POST", path: `/browser/${browserId}/input`, body: { type: "click", x: 10, y: 20, button: "left", control: "user" }, model: "BrowserSession", at: "browser" })
       await call({ name: "clickBrowserElement → POST /browser/:id/input", method: "POST", path: `/browser/${browserId}/input`, body: { type: "click_ref", index: 2, button: "left", control: "user" }, model: "BrowserSession", at: "browser" })
       await call({ name: "fillBrowserElement → POST /browser/:id/input", method: "POST", path: `/browser/${browserId}/input`, body: { type: "fill_ref", index: 1, text: "hello", submit: false, control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "fillFocusedBrowser → POST /browser/:id/input", method: "POST", path: `/browser/${browserId}/input`, body: { type: "fill_focused", text: "hello-focused", submit: false, control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "selectBrowserOption → POST /browser/:id/input", method: "POST", path: `/browser/${browserId}/input`, body: { type: "select_option", value: "opt1", index: 1, selector: "#q", control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "uploadBrowserFile → POST /browser/:id/upload", method: "POST", path: `/browser/${browserId}/upload`, body: { name: "note.txt", data: Buffer.from("hello-upload").toString("base64"), index: 1, selector: "#q", control: "user" }, model: "BrowserSession", at: "browser" })
+      await call({ name: "inspectBrowserAt → POST /browser/:id/inspect", method: "POST", path: `/browser/${browserId}/inspect`, body: { x: 120, y: 180 }, model: "BrowserInspectResponse" })
+      await call({ name: "findInBrowser → POST /browser/:id/find", method: "POST", path: `/browser/${browserId}/find`, body: { query: "hello", action: "find" }, model: "BrowserFindResponse" })
+      await call({ name: "downloadBrowserScreenshotTo → GET /browser/:id/screenshot", method: "GET", path: `/browser/${browserId}/screenshot`, raw: true })
+      await call({ name: "downloadBrowserMediaTo → GET /browser/:id/media/:index", method: "GET", path: `/browser/${browserId}/media/0`, raw: true })
       await call({ name: "browserTabAction(new) → POST /browser/:id/tabs", method: "POST", path: `/browser/${browserId}/tabs`, body: { action: "new", url: "https://example.com/tab2", control: "user" }, model: "BrowserTabResult" })
       await call({ name: "keyBrowser → POST /browser/:id/input (key)", method: "POST", path: `/browser/${browserId}/input`, body: { type: "key", key: "Enter", control: "user" }, model: "BrowserSession", at: "browser" })
       await call({ name: "typeBrowser → POST /browser/:id/input (type)", method: "POST", path: `/browser/${browserId}/input`, body: { type: "type", text: "hello", control: "user" }, model: "BrowserSession", at: "browser" })

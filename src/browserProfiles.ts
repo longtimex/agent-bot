@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve, sep } from "node:path"
 import { decryptPayload, encryptPayload } from "./apiCrypto.js"
 import { BrowserError, type BrowserProfileInfo } from "./browserTypes.js"
@@ -187,4 +187,55 @@ export function resolveBrowserUploadFiles(
     resolved.push(real)
   }
   return resolved
+}
+
+const MAX_CLIENT_UPLOAD_BYTES = 20 * 1024 * 1024
+
+/** Stages a base64 file uploaded by the mobile viewer into `inboxDir` and returns its relative path. */
+export function stageBrowserUploadBytes(inboxDir: string | undefined, rawName: string, base64Data: string): string {
+  if (!inboxDir?.trim()) {
+    throw new BrowserError(400, "当前未配置浏览器上传暂存目录（inbox）")
+  }
+  const trimmedData = base64Data.trim()
+  if (!trimmedData) throw new BrowserError(400, "上传文件内容不能为空")
+  const bytes = Buffer.from(trimmedData, "base64")
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_CLIENT_UPLOAD_BYTES) {
+    throw new BrowserError(400, `单次上传文件大小需在 1B–20MB 之间`)
+  }
+  const safeName =
+    rawName
+      .replace(/[\0-\x1f/\\:*?"<>|]+/g, "_")
+      .replace(/^\.+/, "")
+      .trim()
+      .slice(0, 96) || "upload.bin"
+  mkdirSync(inboxDir, { recursive: true })
+  const fileName = `browser-upload-${Date.now()}-${safeName}`
+  const fullPath = join(inboxDir, fileName)
+  writeFileSync(fullPath, bytes, { mode: 0o600 })
+  return `inbox/${fileName}`
+}
+
+/** Verifies that a recorded download still resides strictly inside `outboxDir` before streaming. */
+export function resolveBrowserDownloadPath(outboxDir: string | undefined, relPath: string): string {
+  if (!outboxDir?.trim()) {
+    throw new BrowserError(404, "当前未启用浏览器下载目录（outbox）")
+  }
+  const root = resolve(outboxDir)
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "")
+  const candidate = normalized.startsWith("outbox/")
+    ? resolve(root, normalized.slice("outbox/".length))
+    : resolve(root, normalized)
+  if (!existsSync(candidate)) {
+    throw new BrowserError(404, "下载文件已不存在或已被清理")
+  }
+  let real: string
+  try {
+    real = realpathSync(candidate)
+  } catch {
+    throw new BrowserError(404, "无法读取下载文件")
+  }
+  if (!isWithinRealRoot(real, root) || !statSync(real).isFile()) {
+    throw new BrowserError(403, "禁止读取下载沙箱目录以外的文件")
+  }
+  return real
 }

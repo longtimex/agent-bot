@@ -3,7 +3,7 @@ import test from "node:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BrowserError, BrowserSessionManager, type BrowserPage, type BrowserRuntimeFactory, type BrowserStreamEvent } from "../src/browserSession.js"
+import { BrowserError, BrowserSessionManager, normalizeBrowserUrl, type BrowserPage, type BrowserRuntimeFactory, type BrowserStreamEvent } from "../src/browserSession.js"
 import { BrowserProfileStore } from "../src/browserProfiles.js"
 import { createCoalescedJsonWriter, flushAllPendingWritesSync, readJsonObject } from "../src/jsonStore.js"
 import { findChromeExecutable, toPlaywrightProxy } from "../src/browserRuntime.js"
@@ -930,4 +930,294 @@ test("createCoalescedJsonWriter coalesces burst updates and flushes synchronousl
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("dynamic setViewport resizes in-place or recreates context when mobile/dpr toggles", async () => {
+  const launches: Array<{ width?: number; height?: number; dpr?: number; mobile?: boolean }> = []
+  const inPlaceResizes: Array<{ width: number; height: number }> = []
+
+  class ViewportPage extends FakePage {
+    async setViewport(vp: { width: number; height: number }): Promise<void> {
+      inPlaceResizes.push({ width: vp.width, height: vp.height })
+    }
+    async exportState() {
+      return { cookies: [{ name: "sid", value: "keep-me" }] }
+    }
+  }
+
+  const manager = new BrowserSessionManager({
+    factory: {
+      launch: async (opts) => {
+        launches.push({ ...opts?.viewport })
+        return new ViewportPage()
+      },
+    },
+    log,
+    viewport: { width: 412, height: 915, dpr: 2, mobile: true },
+    idleMs: 30_000,
+    allowPrivateNetwork: true,
+  })
+
+  try {
+    const opened = await manager.open("api:app", "https://example.com/app", "user")
+    assert.equal(launches.length, 1)
+    assert.deepEqual(opened.viewport, { width: 412, height: 915, dpr: 2, mobile: true })
+
+    // Changing width/height only should resize in-place without relaunching Chromium context
+    const resized = await manager.setViewport(opened.id, "api:app", { width: 412, height: 740, dpr: 2, mobile: true })
+    assert.equal(launches.length, 1, "dimension-only change must resize in-place")
+    assert.deepEqual(inPlaceResizes, [{ width: 412, height: 740 }])
+    assert.deepEqual(resized.viewport, { width: 412, height: 740, dpr: 2, mobile: true })
+
+    // Toggling mobile -> desktop (1280x800, mobile=false) swaps context while preserving URL/cookies
+    const desktop = await manager.setViewport(opened.id, "api:app", { width: 1280, height: 800, dpr: 2, mobile: false })
+    assert.equal(launches.length, 2, "mobile/desktop mode switch must recreate context with new UA/DPR")
+    assert.deepEqual(desktop.viewport, { width: 1280, height: 800, dpr: 2, mobile: false })
+    assert.equal(desktop.url, "https://example.com/app")
+  } finally {
+    await manager.dispose()
+  }
+})
+
+test("focusedElement probing, fill_focused, select_option, password trace masking, and scroll coalescing", async () => {
+  let activePassword = false
+  let screenshotCalls = 0
+  const scrollCalls: Array<[number, number]> = []
+  const filledFocused: Array<{ text: string; submit?: boolean }> = []
+  const selectedOptions: Array<{ value: string; selector?: string }> = []
+
+  class InteractivePage extends FakePage {
+    async screenshot(): Promise<Buffer> {
+      screenshotCalls += 1
+      return Buffer.from([0xff, 0xd8, 0xff, 0xd9])
+    }
+    async startScreencast(_fps: number, onFrame: (jpeg: Buffer) => void): Promise<() => void> {
+      onFrame(Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+      return () => {}
+    }
+    async click(x: number, y: number): Promise<void> {
+      await wait(25)
+      this.actions.push(`click:${x}:${y}`)
+    }
+    async scroll(dx: number, dy: number): Promise<void> {
+      scrollCalls.push([dx, dy])
+    }
+    async focusedElement() {
+      return {
+        tag: "input",
+        inputType: activePassword ? "password" : "text",
+        label: activePassword ? "密码" : "用户名",
+        value: activePassword ? "" : "alice",
+        isEditable: true,
+        isPassword: activePassword,
+        isFile: false,
+        multiline: false,
+        selector: activePassword ? "#pwd" : "#user",
+        x: 100,
+        y: 200,
+        options: [],
+      }
+    }
+    async fillFocused(text: string, submit?: boolean): Promise<void> {
+      filledFocused.push({ text, submit })
+    }
+    async selectOption(ref: { value: string; selector?: string }): Promise<void> {
+      selectedOptions.push(ref)
+    }
+  }
+
+  const page = new InteractivePage()
+  const manager = new BrowserSessionManager({
+    factory: factory(page),
+    log,
+    idleMs: 30_000,
+    allowPrivateNetwork: true,
+  })
+
+  try {
+    const view = await manager.open("api:app", "https://example.com/login", "user")
+    const unsub = manager.subscribe(view.id, "api:app", () => {})
+    await wait(20)
+    const baselineScreenshots = screenshotCalls
+
+    // Burst 4 scrolls behind a slow click: the queued scrolls must coalesce into ONE Playwright scroll
+    const clickP = manager.input(view.id, "api:app", { type: "click", x: 100, y: 200, button: "left" }, "user")
+    const s1 = manager.input(view.id, "api:app", { type: "scroll", deltaX: 0, deltaY: 120 }, "user")
+    const s2 = manager.input(view.id, "api:app", { type: "scroll", deltaX: 0, deltaY: 180 }, "user")
+    const s3 = manager.input(view.id, "api:app", { type: "scroll", deltaX: 10, deltaY: 200 }, "user")
+    await Promise.all([clickP, s1, s2, s3])
+
+    assert.equal(scrollCalls.length, 1, "concurrent queued scrolls must coalesce into a single page.scroll call")
+    assert.deepEqual(scrollCalls[0], [10, 500])
+    assert.equal(screenshotCalls, baselineScreenshots, "active CDP screencast must skip redundant synchronous screenshot() on input")
+
+    // Verify focusedElement & password masking in lastAction
+    activePassword = true
+    const afterClickPwd = await manager.input(view.id, "api:app", { type: "click", x: 100, y: 240, button: "left" }, "user")
+    assert.equal(afterClickPwd.focusedElement?.isPassword, true)
+    assert.equal(afterClickPwd.focusedElement?.value, "")
+
+    const afterFillPwd = await manager.input(
+      view.id,
+      "api:app",
+      { type: "fill_focused", text: "my-super-secret-pass", submit: true },
+      "user",
+    )
+    assert.equal(filledFocused.length, 1)
+    assert.equal(filledFocused[0]?.submit, true)
+    assert.doesNotMatch(afterFillPwd.lastAction?.summary ?? "", /my-super-secret-pass/, "password text must be masked in lastAction trace")
+    assert.match(afterFillPwd.lastAction?.summary ?? "", /•••/)
+
+    await manager.input(view.id, "api:app", { type: "select_option", selector: "#role", value: "admin" }, "user")
+    assert.equal(selectedOptions.length, 1)
+    assert.equal(selectedOptions[0]?.value, "admin")
+
+    unsub()
+  } finally {
+    await manager.dispose()
+  }
+})
+
+test("uploadClientFile stages base64 to inbox and resolveDownload blocks outbox traversal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "browser-client-files-"))
+  const inboxDir = join(dir, "inbox")
+  const outboxDir = join(dir, "outbox")
+  mkdirSync(inboxDir, { recursive: true })
+  mkdirSync(outboxDir, { recursive: true })
+  writeFileSync(join(outboxDir, "safe-report.pdf"), "SAFE-PDF")
+  writeFileSync(join(dir, "outside.secret"), "TOP-SECRET")
+
+  const uploadedPaths: string[] = []
+  class ClientFilePage extends FakePage {
+    async uploadElement(ref: { files: string[] }): Promise<void> {
+      uploadedPaths.push(...ref.files)
+    }
+    downloads() {
+      return [
+        { name: "safe-report.pdf", path: "outbox/safe-report.pdf", bytes: 8, completedAt: 1 },
+        { name: "evil.txt", path: "outbox/../outside.secret", bytes: 10, completedAt: 2 },
+      ]
+    }
+  }
+
+  const manager = new BrowserSessionManager({
+    factory: factory(new ClientFilePage()),
+    log,
+    inboxDir,
+    outboxDir,
+    idleMs: 30_000,
+    allowPrivateNetwork: true,
+  })
+
+  try {
+    const view = await manager.open("api:app", "https://example.com/files", "user")
+    await manager.uploadClientFile(
+      view.id,
+      "api:app",
+      { name: "../my doc.txt", data: Buffer.from("hello mobile upload").toString("base64"), selector: "#file" },
+      "user",
+    )
+    assert.equal(uploadedPaths.length, 1)
+    assert.equal(readFileSync(uploadedPaths[0]!, "utf8"), "hello mobile upload")
+
+    const resolved = manager.resolveDownload(view.id, "api:app", 0)
+    assert.equal(resolved.name, "safe-report.pdf")
+    assert.equal(readFileSync(resolved.filePath, "utf8"), "SAFE-PDF")
+
+    assert.throws(() => manager.resolveDownload(view.id, "api:app", 1), /禁止读取下载沙箱目录以外的文件/)
+  } finally {
+    await manager.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("Omnibox search normalization, page scroll/history metrics, inspectAt, and findInPage", async () => {
+  // Bare domains & localhost stay direct URLs; search phrases & keywords become search URLs
+  assert.equal(normalizeBrowserUrl("github.com/org/repo"), "https://github.com/org/repo")
+  assert.equal(normalizeBrowserUrl("localhost:3000/test", true), "http://localhost:3000/test")
+  assert.equal(normalizeBrowserUrl("localhost:3000/test", false), "https://localhost:3000/test")
+  assert.equal(
+    normalizeBrowserUrl("playwright screencast docs"),
+    "https://www.bing.com/search?q=playwright%20screencast%20docs",
+  )
+  assert.equal(normalizeBrowserUrl("知乎"), "https://www.bing.com/search?q=%E7%9F%A5%E4%B9%8E")
+
+  const prevTpl = process.env.BROWSER_SEARCH_URL
+  try {
+    process.env.BROWSER_SEARCH_URL = "https://duckduckgo.com/?q={query}"
+    assert.equal(normalizeBrowserUrl("agent bot"), "https://duckduckgo.com/?q=agent%20bot")
+  } finally {
+    if (prevTpl === undefined) delete process.env.BROWSER_SEARCH_URL
+    else process.env.BROWSER_SEARCH_URL = prevTpl
+  }
+
+  let scrollY = 0
+  let findIdx = 0
+  class RichInspectPage extends FakePage {
+    override async scroll(_dx: number, dy: number): Promise<void> {
+      scrollY = Math.max(0, scrollY + Math.round(dy))
+    }
+    async pageMetrics() {
+      return {
+        scrollY,
+        scrollHeight: 2_400,
+        canGoBack: this.urlValue !== "about:blank",
+        canGoForward: false,
+      }
+    }
+    async inspectAt(x: number, y: number) {
+      return {
+        tag: "a",
+        text: "Documentation",
+        href: "https://example.com/docs",
+        isEditable: false,
+        selector: "#docs-link",
+        x,
+        y,
+      }
+    }
+    async findInPage(query: string, action = "find") {
+      if (action === "clear" || !query.trim()) {
+        findIdx = 0
+        return { query: "", activeMatch: 0, totalMatches: 0 }
+      }
+      const total = 3
+      if (action === "next") findIdx = (findIdx + 1) % total
+      else if (action === "prev") findIdx = (findIdx - 1 + total) % total
+      else findIdx = 0
+      return { query: query.trim(), activeMatch: findIdx + 1, totalMatches: total }
+    }
+  }
+
+  const manager = new BrowserSessionManager({
+    factory: factory(new RichInspectPage()),
+    log,
+    viewport: { width: 412, height: 800 },
+    idleMs: 30_000,
+    allowPrivateNetwork: true,
+  })
+
+  try {
+    const opened = await manager.open("api:app", "https://example.com/", "user")
+    assert.equal(opened.canGoBack, true)
+    assert.equal(opened.scrollHeight, 2_400)
+
+    const scrolled = await manager.input(opened.id, "api:app", { type: "scroll", deltaX: 0, deltaY: 360 }, "user")
+    assert.equal(scrolled.scrollY, 360)
+
+    const hit = await manager.inspectAt(opened.id, "api:app", 500, 900)
+    assert.equal(hit?.href, "https://example.com/docs")
+    assert.equal(hit?.x, 411, "inspectAt coordinates clamp within viewport")
+    assert.equal(hit?.y, 799)
+
+    const f1 = await manager.findInPage(opened.id, "api:app", "Example", "find")
+    assert.deepEqual(f1.result, { query: "Example", activeMatch: 1, totalMatches: 3 })
+    const f2 = await manager.findInPage(opened.id, "api:app", "Example", "next")
+    assert.equal(f2.result.activeMatch, 2)
+    const cleared = await manager.findInPage(opened.id, "api:app", "", "clear")
+    assert.equal(cleared.result.totalMatches, 0)
+  } finally {
+    await manager.dispose()
+  }
+})
+
 

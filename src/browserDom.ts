@@ -1,13 +1,53 @@
 import type { Page } from "playwright-core"
 import type {
   BrowserElementSummary,
+  BrowserFindAction,
+  BrowserFindResult,
+  BrowserFocusedElement,
   BrowserHeading,
+  BrowserHitTarget,
   BrowserPageMeta,
+  BrowserPageMetrics,
   BrowserPageSnapshot,
+  BrowserSelectOption,
   BrowserSnapshotOptions,
 } from "./browserTypes.js"
 
 const REF_ATTR = "data-agentbot-ref"
+
+interface DomRect {
+  left: number
+  top: number
+  right: number
+  bottom: number
+  width: number
+  height: number
+}
+
+interface DomElement {
+  id?: string
+  tagName: string
+  innerText?: string
+  textContent?: string
+  value?: string
+  placeholder?: string
+  href?: string
+  type?: string
+  disabled?: boolean
+  checked?: boolean
+  selectedIndex?: number
+  options?: ArrayLike<{ text?: string }>
+  labels?: ArrayLike<{ innerText?: string; textContent?: string }>
+  parentElement?: DomElement | null
+  children?: ArrayLike<DomElement>
+  getAttribute: (name: string) => string | null
+  setAttribute: (name: string, value: string) => void
+  removeAttribute: (name: string) => void
+  closest: (sel: string) => DomElement | null
+  querySelector: (sel: string) => DomElement | null
+  querySelectorAll: (sel: string) => ArrayLike<DomElement>
+  getBoundingClientRect: () => DomRect
+}
 const INTERACTIVE_QUERY = [
   "a[href]",
   "button",
@@ -44,37 +84,6 @@ export async function extractPageSnapshot(
 
   const evaluated = await page.evaluate(
     ({ attr, interactiveSel, scopeSel, textCap }) => {
-      interface DomRect {
-        left: number
-        top: number
-        right: number
-        bottom: number
-        width: number
-        height: number
-      }
-      interface DomElement {
-        id?: string
-        tagName: string
-        innerText?: string
-        textContent?: string
-        value?: string
-        placeholder?: string
-        href?: string
-        type?: string
-        disabled?: boolean
-        checked?: boolean
-        selectedIndex?: number
-        options?: ArrayLike<{ text?: string }>
-        labels?: ArrayLike<{ innerText?: string; textContent?: string }>
-        parentElement?: DomElement | null
-        children?: ArrayLike<DomElement>
-        getAttribute: (name: string) => string | null
-        setAttribute: (name: string, value: string) => void
-        removeAttribute: (name: string) => void
-        closest: (sel: string) => DomElement | null
-        querySelectorAll: (sel: string) => ArrayLike<DomElement>
-        getBoundingClientRect: () => DomRect
-      }
       interface DomDocument {
         title?: string
         documentElement?: {
@@ -387,4 +396,431 @@ export async function uploadPageElement(
     loc.click({ timeout: 8_000 }),
   ])
   await chooser.setFiles(ref.files)
+}
+
+/**
+ * Fast (<2ms) inspection of `document.activeElement` after a tap or key press so mobile
+ * clients can automatically surface a smart input bar, password mask, `<select>` picker,
+ * or native file uploader without running a full DOM snapshot.
+ */
+export async function inspectFocusedElement(page: Page): Promise<BrowserFocusedElement | undefined> {
+  return page
+    .evaluate(() => {
+      interface ActiveNode {
+        id?: string
+        tagName?: string
+        type?: string
+        value?: string
+        placeholder?: string
+        innerText?: string
+        textContent?: string
+        isContentEditable?: boolean
+        disabled?: boolean
+        readOnly?: boolean
+        options?: ArrayLike<{ value?: string; text?: string; label?: string; selected?: boolean }>
+        labels?: ArrayLike<{ innerText?: string; textContent?: string }>
+        getAttribute?: (k: string) => string | null
+        closest?: (s: string) => { innerText?: string } | null
+        getBoundingClientRect?: () => { left: number; top: number; width: number; height: number }
+      }
+      const g = globalThis as unknown as {
+        document?: {
+          activeElement?: ActiveNode | null
+          body?: unknown
+          documentElement?: unknown
+        }
+        CSS?: { escape?: (ident: string) => string }
+      }
+      const doc = g.document
+      const active = doc?.activeElement
+      if (!active || active === doc?.body || active === doc?.documentElement || active.disabled) return undefined
+      const tag = (active.tagName || "").toLowerCase()
+      if (!tag) return undefined
+
+      const rawType = tag === "input" ? (active.getAttribute?.("type") || active.type || "text").toLowerCase() : undefined
+      const nonTextInputs = new Set(["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden", "range", "color"])
+      const isFile = tag === "input" && rawType === "file"
+      const isPassword = tag === "input" && rawType === "password"
+      const isContentEditable = Boolean(active.isContentEditable)
+      const isSelect = tag === "select"
+      const isEditable =
+        !active.readOnly &&
+        (tag === "textarea" || isContentEditable || (tag === "input" && !nonTextInputs.has(rawType || "text")))
+
+      if (!isEditable && !isFile && !isSelect) return undefined
+
+      const labelRaw =
+        active.getAttribute?.("aria-label")?.trim() ||
+        (active.labels && active.labels.length > 0 ? (active.labels[0]?.innerText || active.labels[0]?.textContent || "").trim() : "") ||
+        active.closest?.("label")?.innerText?.trim() ||
+        active.placeholder ||
+        active.getAttribute?.("placeholder") ||
+        active.getAttribute?.("name") ||
+        tag
+      const label = labelRaw.replace(/\s+/g, " ").trim().slice(0, 80) || tag
+      const placeholder = (active.placeholder || active.getAttribute?.("placeholder") || "").replace(/\s+/g, " ").trim().slice(0, 80) || undefined
+
+      const rect = active.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 0, height: 0 }
+      const x = Math.max(0, Math.round(rect.left + rect.width / 2))
+      const y = Math.max(0, Math.round(rect.top + rect.height / 2))
+
+      let selector: string | undefined
+      const id = active.id?.trim()
+      if (id) {
+        const esc = g.CSS?.escape ? g.CSS.escape(id) : id.replace(/([^a-zA-Z0-9_-])/g, "\\$1")
+        selector = `#${esc}`
+      } else {
+        const name = active.getAttribute?.("name")?.trim()
+        if (name && !name.includes('"')) selector = `${tag}[name="${name}"]`
+      }
+
+      const options: BrowserSelectOption[] = []
+      if (isSelect && active.options) {
+        for (let i = 0; i < active.options.length && options.length < 60; i += 1) {
+          const opt = active.options[i]!
+          options.push({
+            value: String(opt.value ?? ""),
+            label: (opt.label || opt.text || opt.value || "").replace(/\s+/g, " ").trim().slice(0, 80),
+            selected: Boolean(opt.selected),
+          })
+        }
+      }
+
+      const rawValue =
+        isPassword || isFile
+          ? ""
+          : tag === "input" || tag === "textarea" || isSelect
+            ? String(active.value ?? "")
+            : String(active.innerText ?? active.textContent ?? "")
+
+      return {
+        tag,
+        ...(rawType ? { inputType: rawType } : {}),
+        label,
+        value: rawValue.slice(0, 4_000),
+        ...(placeholder ? { placeholder } : {}),
+        isEditable,
+        isPassword,
+        isFile,
+        multiline: tag === "textarea" || isContentEditable,
+        ...(selector ? { selector } : {}),
+        x,
+        y,
+        options,
+      } satisfies BrowserFocusedElement
+    })
+    .catch(() => undefined)
+}
+
+/** Atomically replaces the text of the currently focused input/textarea/contenteditable. */
+export async function fillFocusedElement(page: Page, text: string, submit?: boolean): Promise<void> {
+  const handled = await page
+    .evaluate((nextText) => {
+      const g = globalThis as unknown as {
+        document?: { activeElement?: Record<string, unknown> | null }
+        HTMLInputElement?: { prototype: object }
+        HTMLTextAreaElement?: { prototype: object }
+        Event?: new (type: string, init?: { bubbles?: boolean }) => unknown
+      }
+      const active = g.document?.activeElement
+      if (!active) return "none"
+      const tag = String(active.tagName || "").toLowerCase()
+      if (tag === "input" || tag === "textarea") {
+        const proto = tag === "input" ? g.HTMLInputElement?.prototype : g.HTMLTextAreaElement?.prototype
+        const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : undefined
+        if (desc?.set) desc.set.call(active, nextText)
+        else active.value = nextText
+        if (g.Event) {
+          ;(active.dispatchEvent as ((e: unknown) => boolean) | undefined)?.(new g.Event("input", { bubbles: true }))
+          ;(active.dispatchEvent as ((e: unknown) => boolean) | undefined)?.(new g.Event("change", { bubbles: true }))
+        }
+        return "filled"
+      }
+      if (active.isContentEditable) return "contenteditable"
+      return "other"
+    }, text)
+    .catch(() => "other")
+
+  if (handled === "contenteditable" || handled === "other") {
+    await page.keyboard.press(process.platform === "darwin" ? "Meta+a" : "Control+a").catch(() => undefined)
+    await page.keyboard.press("Backspace").catch(() => undefined)
+    if (text) await page.keyboard.insertText(text)
+  }
+  if (submit) await page.keyboard.press("Enter")
+}
+
+export async function selectPageOption(
+  page: Page,
+  ref: { index?: number; selector?: string; value: string },
+): Promise<void> {
+  if ((typeof ref.selector === "string" && ref.selector.trim()) || (typeof ref.index === "number" && ref.index >= 1)) {
+    const loc = await resolveTargetLocator(page, ref)
+    await loc.selectOption(ref.value, { timeout: 8_000 })
+    return
+  }
+  const ok = await page
+    .evaluate((val) => {
+      const g = globalThis as unknown as {
+        document?: { activeElement?: Record<string, unknown> | null }
+        Event?: new (type: string, init?: { bubbles?: boolean }) => unknown
+      }
+      const active = g.document?.activeElement
+      if (!active || String(active.tagName || "").toLowerCase() !== "select") return false
+      active.value = val
+      if (g.Event) {
+        ;(active.dispatchEvent as ((e: unknown) => boolean) | undefined)?.(new g.Event("input", { bubbles: true }))
+        ;(active.dispatchEvent as ((e: unknown) => boolean) | undefined)?.(new g.Event("change", { bubbles: true }))
+      }
+      return true
+    }, ref.value)
+    .catch(() => false)
+  if (!ok) throw new Error("当前焦点不是下拉选择框 <select>")
+}
+
+/** Fast (<1.5ms) probe of scroll position and back/forward availability on the active page. */
+export async function readPageMetrics(page: Page): Promise<BrowserPageMetrics | undefined> {
+  return page
+    .evaluate(() => {
+      const g = globalThis as unknown as {
+        scrollY?: number
+        navigation?: { canGoBack?: boolean; canGoForward?: boolean }
+        history?: { length?: number }
+        location?: { href?: string }
+        document?: {
+          documentElement?: { scrollTop?: number; scrollHeight?: number }
+          body?: { scrollHeight?: number } | null
+        }
+      }
+      const docEl = g.document?.documentElement
+      const body = g.document?.body
+      const scrollY = Math.max(0, Math.round(g.scrollY ?? docEl?.scrollTop ?? 0))
+      const scrollHeight = Math.max(0, Math.round(Math.max(docEl?.scrollHeight ?? 0, body?.scrollHeight ?? 0)))
+      const nav = g.navigation
+      const href = g.location?.href ?? "about:blank"
+      const canGoBack =
+        typeof nav?.canGoBack === "boolean"
+          ? nav.canGoBack
+          : (g.history?.length ?? 0) > 1 && href !== "about:blank"
+      const canGoForward = typeof nav?.canGoForward === "boolean" ? nav.canGoForward : false
+      return { scrollY, scrollHeight, canGoBack, canGoForward }
+    })
+    .catch(() => undefined)
+}
+
+/** Hit-tests the DOM element at `(x, y)` for mobile long-press context actions (links, images, text). */
+export async function inspectPagePoint(page: Page, x: number, y: number): Promise<BrowserHitTarget | undefined> {
+  return page
+    .evaluate(
+      ({ px, py }) => {
+        const g = globalThis as unknown as {
+          CSS?: { escape?: (s: string) => string }
+          getSelection?: () => { toString: () => string } | null
+          document?: {
+            elementFromPoint?: (x: number, y: number) => DomElement | null
+          }
+        }
+        const el = g.document?.elementFromPoint?.(px, py)
+        if (!el) return undefined
+        const tag = (el.tagName || "div").toLowerCase()
+        const rawType = tag === "input" ? (el.getAttribute("type") || el.type || "text").toLowerCase() : undefined
+        const isPassword = rawType === "password"
+        const nonTextTypes = new Set(["button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden"])
+        const isEditable =
+          (tag === "input" && !nonTextTypes.has(rawType ?? "text")) ||
+          tag === "textarea" ||
+          Boolean((el as unknown as { isContentEditable?: boolean }).isContentEditable)
+
+        const anchor = (tag === "a" ? el : el.closest("a[href]")) as (DomElement & { href?: string }) | null
+        const rawHref = anchor?.href || anchor?.getAttribute?.("href") || undefined
+        const href = rawHref && /^(?:https?:|mailto:|tel:)/i.test(rawHref) ? rawHref.slice(0, 1_024) : undefined
+
+        const imgEl = (tag === "img" ? el : el.querySelector("img")) as (DomElement & { currentSrc?: string; src?: string }) | null
+        const rawSrc = imgEl?.currentSrc || imgEl?.src || imgEl?.getAttribute?.("src") || undefined
+        const src = rawSrc && /^(?:https?:|data:image\/)/i.test(rawSrc) ? rawSrc.slice(0, 1_024) : undefined
+        const alt = (imgEl?.getAttribute?.("alt") || el.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 160) || undefined
+
+        const selected = g.getSelection?.()?.toString().replace(/\s+/g, " ").trim() || ""
+        const ownText = isPassword
+          ? ""
+          : (
+              selected ||
+              (anchor?.innerText ?? "") ||
+              el.innerText ||
+              el.textContent ||
+              el.getAttribute("aria-label") ||
+              el.getAttribute("title") ||
+              (tag === "input" || tag === "textarea" ? el.value || "" : "") ||
+              alt ||
+              ""
+            )
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 600)
+
+        const esc = (s: string): string => (g.CSS?.escape ? g.CSS.escape(s) : s.replace(/([^a-zA-Z0-9_-])/g, "\\$1"))
+        let selector = tag
+        if (el.id?.trim()) {
+          selector = `#${esc(el.id.trim())}`
+        } else {
+          const name = el.getAttribute("name")?.trim()
+          if (name && !name.includes('"')) selector = `${tag}[name="${name}"]`
+        }
+
+        return {
+          tag,
+          text: ownText,
+          ...(href ? { href } : {}),
+          ...(src ? { src } : {}),
+          ...(alt ? { alt } : {}),
+          isEditable,
+          selector,
+          x: Math.round(px),
+          y: Math.round(py),
+        } satisfies BrowserHitTarget
+      },
+      { px: x, py: y },
+    )
+    .catch(() => undefined)
+}
+
+/**
+ * Non-destructive in-page text search using Chromium's CSS Custom Highlight API (`CSS.highlights`),
+ * scrolling the active match into view without mutating React/Vue DOM text nodes.
+ */
+export async function findInBrowserPage(
+  page: Page,
+  rawQuery: string,
+  action: BrowserFindAction = "find",
+): Promise<BrowserFindResult> {
+  const query = rawQuery.trim().slice(0, 200)
+  if (action === "clear" || !query) {
+    await page
+      .evaluate(() => {
+        const g = globalThis as unknown as {
+          CSS?: { highlights?: { delete: (name: string) => void } }
+          __abFindState?: unknown
+        }
+        g.CSS?.highlights?.delete("ab-find")
+        g.CSS?.highlights?.delete("ab-find-active")
+        g.__abFindState = undefined
+      })
+      .catch(() => undefined)
+    return { query: "", activeMatch: 0, totalMatches: 0 }
+  }
+
+  return page
+    .evaluate(
+      ({ q, act }) => {
+        interface DomTextNode {
+          nodeType: number
+          nodeValue?: string | null
+          parentElement?: (DomElement & { scrollIntoView?: (opts?: unknown) => void }) | null
+          childNodes?: ArrayLike<DomTextNode>
+        }
+        interface DomRange {
+          setStart(node: DomTextNode, offset: number): void
+          setEnd(node: DomTextNode, offset: number): void
+          getBoundingClientRect?: () => DomRect
+        }
+        const g = globalThis as unknown as {
+          innerHeight?: number
+          scrollBy?: (x: number, y: number) => void
+          getComputedStyle?: (el: DomElement) => { display?: string; visibility?: string }
+          Range?: new () => DomRange
+          Highlight?: new (...ranges: DomRange[]) => unknown
+          CSS?: { highlights?: { set: (name: string, hl: unknown) => void; delete: (name: string) => void } }
+          __abFindState?: { query: string; index: number }
+          document?: {
+            head?: { appendChild: (el: unknown) => void } | null
+            body?: (DomElement & DomTextNode) | null
+            getElementById?: (id: string) => unknown
+            createElement?: (tag: string) => { id: string; textContent: string }
+            createRange?: () => DomRange
+          }
+        }
+        const doc = g.document
+        if (!doc?.body || !doc.createRange) return { query: q, activeMatch: 0, totalMatches: 0 }
+
+        if (!doc.getElementById?.("__ab-find-style") && doc.head && doc.createElement) {
+          const styleEl = doc.createElement("style")
+          styleEl.id = "__ab-find-style"
+          styleEl.textContent =
+            "::highlight(ab-find){background-color:#fde047;color:#111827;}::highlight(ab-find-active){background-color:#f97316;color:#ffffff;}"
+          doc.head.appendChild(styleEl)
+        }
+
+        const needle = q.toLowerCase()
+        const skipTags = new Set(["script", "style", "noscript", "svg", "template"])
+        const ranges: Array<{ range: DomRange; parent: (DomElement & { scrollIntoView?: (opts?: unknown) => void }) | null }> = []
+
+        const walk = (node: DomTextNode): void => {
+          if (ranges.length >= 200) return
+          if (node.nodeType === 3) {
+            const parent = node.parentElement ?? null
+            if (parent) {
+              const pTag = (parent.tagName || "").toLowerCase()
+              if (skipTags.has(pTag)) return
+              const st = g.getComputedStyle?.(parent)
+              if (st && (st.display === "none" || st.visibility === "hidden")) return
+            }
+            const text = node.nodeValue || ""
+            const lower = text.toLowerCase()
+            let from = 0
+            while (ranges.length < 200) {
+              const hit = lower.indexOf(needle, from)
+              if (hit < 0) break
+              const r = doc.createRange!()
+              r.setStart(node, hit)
+              r.setEnd(node, hit + needle.length)
+              ranges.push({ range: r, parent })
+              from = hit + Math.max(1, needle.length)
+            }
+            return
+          }
+          const children = node.childNodes
+          if (!children) return
+          for (let i = 0; i < children.length && ranges.length < 200; i += 1) {
+            walk(children[i]!)
+          }
+        }
+
+        walk(doc.body)
+        const total = ranges.length
+        if (total === 0) {
+          g.CSS?.highlights?.delete("ab-find")
+          g.CSS?.highlights?.delete("ab-find-active")
+          g.__abFindState = { query: q, index: 0 }
+          return { query: q, activeMatch: 0, totalMatches: 0 }
+        }
+
+        const prev = g.__abFindState
+        let idx = 0
+        if (prev && prev.query.toLowerCase() === needle) {
+          if (act === "next") idx = (prev.index + 1) % total
+          else if (act === "prev") idx = (prev.index - 1 + total) % total
+          else idx = Math.min(prev.index, total - 1)
+        }
+        g.__abFindState = { query: q, index: idx }
+
+        const chosen = ranges[idx]!
+        if (g.CSS?.highlights && g.Highlight) {
+          g.CSS.highlights.set("ab-find", new g.Highlight(...ranges.map((item) => item.range)))
+          g.CSS.highlights.set("ab-find-active", new g.Highlight(chosen.range))
+        }
+
+        const rect = chosen.range.getBoundingClientRect?.()
+        const vh = g.innerHeight || 800
+        if (rect && (rect.top < 48 || rect.bottom > vh - 48)) {
+          if (g.scrollBy) {
+            g.scrollBy(0, rect.top - vh * 0.38)
+          } else {
+            chosen.parent?.scrollIntoView?.({ block: "center", behavior: "instant" })
+          }
+        }
+
+        return { query: q, activeMatch: idx + 1, totalMatches: total }
+      },
+      { q: query, act: action },
+    )
+    .catch(() => ({ query, activeMatch: 0, totalMatches: 0 }))
 }

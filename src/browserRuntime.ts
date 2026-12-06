@@ -2,7 +2,18 @@ import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:f
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Download, type Page } from "playwright-core"
-import { clickPageElement, extractPageSnapshot, fillPageElement, uploadPageElement } from "./browserDom.js"
+import {
+  clickPageElement,
+  extractPageSnapshot,
+  fillFocusedElement,
+  fillPageElement,
+  findInBrowserPage,
+  inspectFocusedElement,
+  inspectPagePoint,
+  readPageMetrics,
+  selectPageOption,
+  uploadPageElement,
+} from "./browserDom.js"
 import { BrowserProfileStore } from "./browserProfiles.js"
 import { assertNotCloudMetadataUrl, assertUrlAllowed, isPrivateAddress } from "./media.js"
 import {
@@ -40,6 +51,8 @@ const MAX_TABS_PER_SESSION = 8
 const MAX_RECENT_DOWNLOADS = 10
 const DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 const SAFE_NON_HTTP_PROTOCOLS = new Set(["about:", "data:", "blob:"])
+const DESKTOP_USER_AGENT =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 /** Playwright-core does not ship a browser; locate the common install locations too. */
 export function findChromeExecutable(): string | undefined {
@@ -144,9 +157,11 @@ export function createDefaultBrowserSessionManager(
   proxyUrl?: () => string | undefined,
   dirs?: { dataDir?: string; inboxDir?: string; outboxDir?: string },
 ): BrowserSessionManager {
-  const viewport = {
+  const viewport: BrowserViewport = {
     width: envInt("BROWSER_VIEWPORT_WIDTH", 412, 240, 1_920),
     height: envInt("BROWSER_VIEWPORT_HEIGHT", 915, 320, 2_400),
+    dpr: envInt("BROWSER_DEVICE_SCALE_FACTOR", 2, 1, 2),
+    mobile: process.env.BROWSER_MOBILE !== "0",
   }
   const allowPrivateNetwork = process.env.BROWSER_ALLOW_PRIVATE_NETWORK === "1"
   const profiles = dirs?.dataDir ? new BrowserProfileStore(dirs.dataDir, log) : undefined
@@ -213,12 +228,13 @@ function playwrightPage(
   initialPage: Page,
   context: BrowserContext,
   browser: Browser,
-  viewport: BrowserViewport,
+  initialViewport: BrowserViewport,
   outboxDir?: string,
   maxDownloadBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
 ): BrowserPage {
   const pages: Page[] = []
   const recentDownloads: BrowserDownloadView[] = []
+  let currentViewport: BrowserViewport = { ...initialViewport }
   let activePage: Page = initialPage
   let lastDialog: string | undefined
   let observer: (() => void) | undefined
@@ -229,6 +245,7 @@ function playwrightPage(
     cdp?: CDPSession
     boundPage?: Page
     ackTimer?: NodeJS.Timeout
+    stillTimer?: NodeJS.Timeout
     lastAckAt: number
     stopped: boolean
   }
@@ -242,11 +259,33 @@ function playwrightPage(
     }
   }
 
+  const scheduleStillKeyframe = (state: ScreencastState | undefined): void => {
+    if (!state || state.stopped) return
+    if (state.stillTimer) clearTimeout(state.stillTimer)
+    state.stillTimer = setTimeout(() => {
+      state.stillTimer = undefined
+      if (state.stopped || screencast !== state) return
+      const page = current()
+      if (page.isClosed()) return
+      void page
+        .screenshot({ type: "jpeg", quality: 82, animations: "disabled" })
+        .then((bytes) => {
+          if (!state.stopped && screencast === state) state.onFrame(bytes)
+        })
+        .catch(() => undefined)
+    }, 260)
+    state.stillTimer.unref?.()
+  }
+
   const detachCdp = (state: ScreencastState | undefined): void => {
     if (!state) return
     if (state.ackTimer) {
       clearTimeout(state.ackTimer)
       state.ackTimer = undefined
+    }
+    if (state.stillTimer) {
+      clearTimeout(state.stillTimer)
+      state.stillTimer = undefined
     }
     const cdp = state.cdp
     state.cdp = undefined
@@ -292,6 +331,7 @@ function playwrightPage(
       } catch {
         // Frame consumer errors must not drop the CDP session.
       }
+      scheduleStillKeyframe(state)
       const minInterval = Math.max(100, Math.round(1_000 / Math.max(1, state.fps)))
       const elapsed = Date.now() - state.lastAckAt
       const sendAck = (): void => {
@@ -308,13 +348,15 @@ function playwrightPage(
         state.ackTimer.unref?.()
       }
     })
+    const dpr = Math.min(Math.max(currentViewport.dpr ?? 2, 1), 2)
     await cdp.send("Page.startScreencast", {
       format: "jpeg",
-      quality: 55,
-      maxWidth: viewport.width,
-      maxHeight: viewport.height,
+      quality: 52,
+      maxWidth: Math.min(currentViewport.width * dpr, 2_560),
+      maxHeight: Math.min(currentViewport.height * dpr, 2_560),
       everyNthFrame: 1,
     })
+    scheduleStillKeyframe(state)
   }
 
   const saveDownload = async (dl: Download): Promise<void> => {
@@ -352,11 +394,21 @@ function playwrightPage(
 
   const trackPage = (target: Page): void => {
     pruneClosed()
-    if (pages.length >= MAX_TABS_PER_SESSION && !pages.includes(target)) {
+    // `context.newPage()` also emits the context's "page" event, so a tab opened through
+    // `newTab()` arrives here twice. Binding the listeners twice would save every download
+    // twice and accept every dialog twice, so the second call only makes it active.
+    if (pages.includes(target)) {
+      activePage = target
+      if (screencast && !screencast.stopped) {
+        void bindCdpToActivePage().catch(() => undefined)
+      }
+      return
+    }
+    if (pages.length >= MAX_TABS_PER_SESSION) {
       void target.close().catch(() => undefined)
       return
     }
-    if (!pages.includes(target)) pages.push(target)
+    pages.push(target)
     activePage = target
     if (screencast && !screencast.stopped) {
       void bindCdpToActivePage().catch(() => undefined)
@@ -411,7 +463,31 @@ function playwrightPage(
     },
     url: () => current().url(),
     title: () => current().title(),
-    screenshot: () => current().screenshot({ type: "jpeg", quality: 55, animations: "disabled" }),
+    screenshot: () => current().screenshot({ type: "jpeg", quality: 78, animations: "disabled" }),
+    notifyInteraction(): void {
+      scheduleStillKeyframe(screencast)
+    },
+    async setViewport(next: BrowserViewport): Promise<void> {
+      currentViewport = { ...next }
+      pruneClosed()
+      await Promise.all(
+        pages.map((p) => p.setViewportSize({ width: next.width, height: next.height }).catch(() => undefined)),
+      )
+      if (screencast && !screencast.stopped) {
+        screencast.boundPage = undefined
+        await bindCdpToActivePage().catch(() => undefined)
+      }
+    },
+    focusedElement: () => inspectFocusedElement(current()),
+    fillFocused: (text, submit) => fillFocusedElement(current(), text, submit),
+    selectOption: (ref) => selectPageOption(current(), ref),
+    pageMetrics: () => readPageMetrics(current()),
+    inspectAt: (x, y) => inspectPagePoint(current(), x, y),
+    findInPage: async (query, action) => {
+      const res = await findInBrowserPage(current(), query, action)
+      scheduleStillKeyframe(screencast)
+      return res
+    },
     async startScreencast(fps: number, onFrame: (jpeg: Buffer) => void): Promise<() => void> {
       detachCdp(screencast)
       const state: ScreencastState = {
@@ -559,11 +635,15 @@ export function createPlaywrightBrowserRuntimeFactory(options: PlaywrightBrowser
           headless: options.headless,
           args: launchArgs,
         })
+        const effectiveViewport = launchOpts?.viewport ?? options.viewport
+        const dpr = Math.min(Math.max(effectiveViewport.dpr ?? 2, 1), 2)
+        const isMobile = effectiveViewport.mobile !== false
         context = await browser.newContext({
-          viewport: options.viewport,
-          isMobile: true,
-          hasTouch: true,
-          deviceScaleFactor: 1,
+          viewport: { width: effectiveViewport.width, height: effectiveViewport.height },
+          isMobile,
+          hasTouch: isMobile,
+          deviceScaleFactor: dpr,
+          ...(!isMobile ? { userAgent: DESKTOP_USER_AGENT } : {}),
           acceptDownloads: Boolean(options.outboxDir),
           ...(launchOpts?.storageState
             ? { storageState: launchOpts.storageState as Parameters<Browser["newContext"]>[0] extends { storageState?: infer S } ? S : never }
@@ -629,7 +709,7 @@ export function createPlaywrightBrowserRuntimeFactory(options: PlaywrightBrowser
           page,
           context,
           browser,
-          options.viewport,
+          effectiveViewport,
           options.outboxDir,
           options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES,
         )

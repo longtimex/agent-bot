@@ -1,8 +1,10 @@
+import { createReadStream, statSync } from "node:fs"
 import { ApiError, type ApiRequestContext } from "./apiCore.js"
 import {
   BrowserError,
   SAFE_BROWSER_KEY_RE,
   type BrowserControl,
+  type BrowserFindAction,
   type BrowserInput,
   type BrowserSessionManager,
   type BrowserSessionView,
@@ -37,7 +39,8 @@ async function routeBrowserInner(
   id: string | undefined,
   action: string | undefined,
 ): Promise<boolean> {
-  if (ctx.segments.length > 3) return false
+  if (ctx.segments.length > 4) return false
+  if (ctx.segments.length === 4 && action !== "media") return false
   const method = ctx.method
 
   if (!id) {
@@ -120,6 +123,29 @@ async function routeBrowserInner(
 
   if (method === "GET" && action === "events") {
     streamBrowser(deps, ctx, id)
+    return true
+  }
+
+  if (method === "GET" && action === "media") {
+    const rawIdx = ctx.segments[3]
+    const index = finiteNumber(rawIdx)
+    if (index === undefined || !Number.isInteger(index) || index < 0) {
+      throw new ApiError(400, "下载文件序号无效")
+    }
+    const resolved = deps.browser.resolveDownload(id, deps.appKey, index)
+    const size = statSync(resolved.filePath).size
+    const encodedName = encodeURIComponent(resolved.name)
+    ctx.res.writeHead(200, {
+      "content-type": "application/octet-stream",
+      "content-length": String(size),
+      "content-disposition": `attachment; filename*=UTF-8''${encodedName}`,
+      "content-security-policy": "sandbox",
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+    })
+    const stream = createReadStream(resolved.filePath)
+    stream.on("error", () => ctx.res.destroy())
+    stream.pipe(ctx.res)
     return true
   }
 
@@ -209,6 +235,63 @@ async function routeBrowserInner(
       deps.json(ctx.res, 200, { browser: await deps.browser.setFrameRate(id, deps.appKey, fps) })
       return true
     }
+    case "viewport": {
+      const body = await deps.readJsonBody(ctx.req)
+      const width = finiteNumber(body.width)
+      const height = finiteNumber(body.height)
+      const dpr = finiteNumber(body.dpr)
+      const mobile = typeof body.mobile === "boolean" ? body.mobile : undefined
+      const control = optionalControl(body.control)
+      deps.json(ctx.res, 200, {
+        browser: await deps.browser.setViewport(
+          id,
+          deps.appKey,
+          {
+            ...(width !== undefined ? { width } : {}),
+            ...(height !== undefined ? { height } : {}),
+            ...(dpr !== undefined ? { dpr } : {}),
+            ...(mobile !== undefined ? { mobile } : {}),
+          },
+          control,
+        ),
+      })
+      return true
+    }
+    case "upload": {
+      const body = await deps.readJsonBody(ctx.req)
+      const rawName = body.name
+      const rawData = body.data
+      const rawIndex = body.index
+      const rawSelector = body.selector
+      const control = optionalControl(body.control)
+      const name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : "upload.bin"
+      const data = typeof rawData === "string" ? rawData : ""
+      const index = rawIndex === undefined || rawIndex === null ? undefined : finiteNumber(rawIndex)
+      const selector = typeof rawSelector === "string" && rawSelector.trim() ? rawSelector.trim() : undefined
+      deps.json(ctx.res, 200, {
+        browser: await deps.browser.uploadClientFile(id, deps.appKey, { name, data, index, selector }, control),
+      })
+      return true
+    }
+    case "inspect": {
+      const body = await deps.readJsonBody(ctx.req)
+      const x = finiteNumber(body.x)
+      const y = finiteNumber(body.y)
+      if (x === undefined || y === undefined) throw new ApiError(400, "缺少元素探测坐标 x/y")
+      const target = await deps.browser.inspectAt(id, deps.appKey, x, y)
+      deps.json(ctx.res, 200, { browser: deps.browser.view(id, deps.appKey), target: target ?? null })
+      return true
+    }
+    case "find": {
+      const body = await deps.readJsonBody(ctx.req)
+      const query = typeof body.query === "string" ? body.query : ""
+      const rawFindAction = body.action
+      const findAction: BrowserFindAction =
+        rawFindAction === "next" || rawFindAction === "prev" || rawFindAction === "clear" ? rawFindAction : "find"
+      const found = await deps.browser.findInPage(id, deps.appKey, query, findAction)
+      deps.json(ctx.res, 200, { browser: found.browser, result: found.result })
+      return true
+    }
     case "close":
       await deps.browser.close(id, deps.appKey)
       deps.json(ctx.res, 200, { ok: true })
@@ -272,6 +355,30 @@ function parseInput(body: Record<string, unknown>, view: BrowserSessionView): Br
       ...(selector ? { selector } : {}),
       text: rawText,
       submit,
+    }
+  }
+  if (type === "fill_focused") {
+    const rawText = body.text
+    const rawSubmit = body.submit
+    if (typeof rawText !== "string" || rawText.length > 4_000) {
+      throw new ApiError(400, "填充文本必须是长度不超过 4000 的字符串")
+    }
+    return { type, text: rawText, submit: rawSubmit === true }
+  }
+  if (type === "select_option") {
+    const rawIndex = body.index
+    const rawSelector = body.selector
+    const rawValue = body.value
+    const index = rawIndex === undefined || rawIndex === null ? undefined : finiteNumber(rawIndex)
+    const selector = typeof rawSelector === "string" && rawSelector.trim() ? rawSelector.trim() : undefined
+    if (typeof rawValue !== "string") {
+      throw new ApiError(400, "value 必须是字符串")
+    }
+    return {
+      type,
+      ...(index !== undefined ? { index } : {}),
+      ...(selector ? { selector } : {}),
+      value: rawValue,
     }
   }
   if (type === "upload_ref") {

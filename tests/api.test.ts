@@ -512,6 +512,10 @@ export async function withApi(
     telegram: { allowUsers: new Set(["42"]), allowAll: false },
   } as unknown as BotConfig
 
+  mkdirSync(join(dir, "inbox"), { recursive: true })
+  mkdirSync(join(dir, "outbox"), { recursive: true })
+  writeFileSync(join(dir, "outbox", "browser-1-report.pdf"), "PDF-CONTRACT-PAYLOAD")
+
   const freeze = new FreezeController(join(dir, "freeze.json"), log)
   const browserTabs: Array<{ url: string; title: string }> = [{ url: "about:blank", title: "Test page" }]
   let browserActiveTab = 0
@@ -522,6 +526,53 @@ export async function withApi(
     url: () => browserTabs[browserActiveTab]?.url ?? "about:blank",
     async title() { return browserTabs[browserActiveTab]?.title ?? "Test page" },
     async screenshot() { return Buffer.from([0xff, 0xd8, 0xff, 0xd9]) },
+    async setViewport() {},
+    async focusedElement() {
+      return {
+        tag: "input",
+        inputType: "search",
+        label: "搜索",
+        value: "hello",
+        placeholder: "输入关键词",
+        isEditable: true,
+        isPassword: false,
+        isFile: false,
+        multiline: false,
+        selector: "#q",
+        x: 120,
+        y: 180,
+        options: [{ value: "opt1", label: "选项一", selected: true }],
+      }
+    },
+    async fillFocused() {},
+    async selectOption() {},
+    async pageMetrics() {
+      return {
+        scrollY: 120,
+        scrollHeight: 1600,
+        canGoBack: true,
+        canGoForward: false,
+      }
+    },
+    async inspectAt(x: number, y: number) {
+      return {
+        tag: "a",
+        text: "更多信息",
+        href: "https://example.com/more",
+        src: "https://example.com/thumb.png",
+        alt: "缩略图",
+        isEditable: false,
+        selector: "a:nth-of-type(1)",
+        x: Math.round(x),
+        y: Math.round(y),
+      }
+    },
+    async findInPage(query: string, action = "find") {
+      if (action === "clear" || !query.trim()) {
+        return { query: "", activeMatch: 0, totalMatches: 0 }
+      }
+      return { query: query.trim(), activeMatch: 1, totalMatches: 3 }
+    },
     async click() {},
     async clickElement() {},
     async fillElement() {},

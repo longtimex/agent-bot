@@ -1,18 +1,36 @@
 import {
+  describeInputTrace,
   executeBrowserInput,
   executeBrowserTabAction,
+  normalizeViewportSpec,
   prepareBrowserInput,
   validateBrowserTargetUrl,
 } from "./browserActions.js"
 import {
+  buildBrowserSessionView,
+  buildEmptyBrowserSnapshot,
+  captureBrowserFallbackFrame,
+  executeBrowserFind,
+  probeBrowserHitTarget,
+  refreshBrowserSessionMeta,
+  startBrowserCapture,
+  stopBrowserCapture,
+  swapBrowserSessionContext,
+  type BrowserCaptureHooks,
+} from "./browserCapture.js"
+import {
   BrowserProfileStore,
+  resolveBrowserDownloadPath,
+  stageBrowserUploadBytes,
   validateBrowserProfileName,
 } from "./browserProfiles.js"
 import {
   BrowserError,
   normalizeBrowserUrl,
   type BrowserControl,
-  type BrowserFrame,
+  type BrowserFindAction,
+  type BrowserFindResult,
+  type BrowserHitTarget,
   type BrowserInput,
   type BrowserLaunchOptions,
   type BrowserPage,
@@ -61,11 +79,12 @@ interface BrowserSession extends BrowserSessionView {
   screencastStarting?: boolean
   observerTimer?: NodeJS.Timeout
   capturing: boolean
+  pendingScroll?: { deltaX: number; deltaY: number; promise?: Promise<BrowserSessionView> }
   /** Every Playwright call and control transfer runs through this FIFO. */
   actionTail: Promise<void>
 }
 
-const DEFAULT_VIEWPORT: BrowserViewport = { width: 412, height: 915 }
+const DEFAULT_VIEWPORT: BrowserViewport = { width: 412, height: 915, dpr: 2, mobile: true }
 const DEFAULT_FRAME_INTERVAL_MS = 200
 const DEFAULT_IDLE_MS = 10 * 60_000
 const DEFAULT_MAX_SESSIONS = 2
@@ -98,7 +117,7 @@ export class BrowserSessionManager {
     this.#factory = deps.factory
     this.#log = deps.log
     this.#freeze = deps.freeze
-    this.#viewport = deps.viewport ?? DEFAULT_VIEWPORT
+    this.#viewport = normalizeViewportSpec(deps.viewport ?? DEFAULT_VIEWPORT, DEFAULT_VIEWPORT)
     this.#frameIntervalMs = Math.min(Math.max(deps.frameIntervalMs ?? DEFAULT_FRAME_INTERVAL_MS, 100), 5_000)
     this.#idleMs = Math.max(deps.idleMs ?? DEFAULT_IDLE_MS, 30_000)
     this.#maxSessions = Math.max(deps.maxSessions ?? DEFAULT_MAX_SESSIONS, 1)
@@ -203,7 +222,11 @@ export class BrowserSessionManager {
       const initialProxy = this.#currentProxyUrl()
       const initialState = requestedProfile ? this.#profiles?.load(requestedProfile) : undefined
       const session = await this.#launchPage(
-        { proxyUrl: initialProxy, ...(initialState !== undefined ? { storageState: initialState } : {}) },
+        {
+          proxyUrl: initialProxy,
+          viewport: this.#viewport,
+          ...(initialState !== undefined ? { storageState: initialState } : {}),
+        },
         async (page) => {
           if (this.#disposed) {
             await page.close().catch(() => undefined)
@@ -221,6 +244,10 @@ export class BrowserSessionManager {
             control: initialControl,
             tabs: [{ index: 0, active: true }],
             activeTab: 0,
+            scrollY: 0,
+            scrollHeight: 0,
+            canGoBack: false,
+            canGoForward: false,
             downloads: [],
             ...(requestedProfile ? { profile: requestedProfile } : {}),
             ...(initialProxy ? { proxy: maskProxyUrl(initialProxy) } : {}),
@@ -256,24 +283,77 @@ export class BrowserSessionManager {
 
   view(sessionOrId: BrowserSession | string, ownerKey?: string): BrowserSessionView {
     const session = typeof sessionOrId === "string" ? this.#getOwner(sessionOrId, ownerKey) : sessionOrId
+    return buildBrowserSessionView(session)
+  }
+
+  async setViewport(
+    id: string,
+    ownerKey: string,
+    rawViewport: Partial<BrowserViewport>,
+    control?: BrowserControl,
+  ): Promise<BrowserSessionView> {
+    this.#guard()
+    const session = this.#getOwner(id, ownerKey)
+    const next = normalizeViewportSpec(rawViewport, session.viewport)
+    await this.#withSessionAction(session, async () => {
+      this.#guard()
+      if (control !== undefined) this.#assertControl(session, control)
+      if (session.status === "closed") throw new BrowserError(409, "浏览器会话正在关闭")
+      const modeChanged =
+        (next.dpr ?? 2) !== (session.viewport.dpr ?? 2) ||
+        (next.mobile !== false) !== (session.viewport.mobile !== false)
+      session.viewport = next
+      if (modeChanged) {
+        const storageState = await session.page.exportState?.().catch(() => undefined)
+        await this.#swapContext(session, {
+          proxyUrl: session.launchedProxyUrl,
+          storageState,
+          viewport: next,
+          skipUrlRestore: false,
+        })
+      } else {
+        await session.page.setViewport?.(next)
+        await this.#refreshMeta(session)
+        this.#emitState(session)
+      }
+    })
+    this.#triggerCapture(session)
+    return this.view(session)
+  }
+
+  resolveDownload(id: string, ownerKey: string, index: number): { filePath: string; name: string } {
+    const session = this.#getOwner(id, ownerKey)
+    const dl = session.downloads[index]
+    if (!dl) throw new BrowserError(404, "找不到对应的浏览器下载条目")
     return {
-      id: session.id,
-      status: session.status,
-      viewport: { ...session.viewport },
-      ...(session.url ? { url: session.url } : {}),
-      ...(session.title ? { title: session.title } : {}),
-      createdAt: session.createdAt,
-      lastActiveAt: session.lastActiveAt,
-      fps: session.fps,
-      control: session.control,
-      tabs: session.tabs.map((tab) => ({ ...tab })),
-      activeTab: session.activeTab,
-      downloads: session.downloads.map((dl) => ({ ...dl })),
-      ...(session.profile ? { profile: session.profile } : {}),
-      ...(session.proxy ? { proxy: session.proxy } : {}),
-      ...(session.lastDialog ? { lastDialog: session.lastDialog } : {}),
-      ...(session.error ? { error: session.error } : {}),
+      filePath: resolveBrowserDownloadPath(this.#outboxDir, dl.path),
+      name: dl.name || "download.bin",
     }
+  }
+
+  async uploadClientFile(
+    id: string,
+    ownerKey: string,
+    payload: { name: string; data: string; index?: number; selector?: string },
+    control?: BrowserControl,
+  ): Promise<BrowserSessionView> {
+    this.#guard()
+    const session = this.#getOwner(id, ownerKey)
+    this.#assertControl(session, control)
+    const stagedRel = stageBrowserUploadBytes(this.#inboxDir, payload.name, payload.data)
+    const selector =
+      payload.selector?.trim() || (payload.index ? undefined : session.focusedElement?.selector || ":focus")
+    return this.input(
+      id,
+      ownerKey,
+      {
+        type: "upload_ref",
+        ...(payload.index ? { index: payload.index } : {}),
+        ...(selector ? { selector } : {}),
+        files: [stagedRel],
+      },
+      control,
+    )
   }
 
   async navigate(id: string, ownerKey: string, rawUrl: string, control?: BrowserControl): Promise<BrowserSessionView> {
@@ -368,26 +448,36 @@ export class BrowserSessionManager {
       return await this.#withSessionAction(session, async () => {
         await this.#refreshMeta(session)
         if (session.page.snapshot) return await session.page.snapshot(options)
-        return {
-          ...(session.url ? { url: session.url } : {}),
-          ...(session.title ? { title: session.title } : {}),
-          text: "",
-          meta: {
-            scrollX: 0,
-            scrollY: 0,
-            scrollWidth: session.viewport.width,
-            scrollHeight: session.viewport.height,
-            viewportWidth: session.viewport.width,
-            viewportHeight: session.viewport.height,
-          },
-          headings: [],
-          elements: [],
-        }
+        return buildEmptyBrowserSnapshot(session)
       })
     } catch (err) {
       if (err instanceof BrowserError) throw err
       throw new BrowserError(502, `读取页面内容失败：${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+
+  async inspectAt(id: string, ownerKey: string, x: number, y: number): Promise<BrowserHitTarget | undefined> {
+    const session = this.#getOwner(id, ownerKey)
+    this.#touch(session)
+    return this.#withSessionAction(session, () => probeBrowserHitTarget(session, x, y))
+  }
+
+  async findInPage(
+    id: string,
+    ownerKey: string,
+    query: string,
+    action: BrowserFindAction = "find",
+  ): Promise<{ browser: BrowserSessionView; result: BrowserFindResult }> {
+    this.#guard()
+    const session = this.#getOwner(id, ownerKey)
+    this.#touch(session)
+    const result = await this.#withSessionAction(session, async () => {
+      const out = await executeBrowserFind(session, query, action)
+      this.#emitState(session)
+      return out
+    })
+    this.#triggerCapture(session)
+    return { browser: this.view(session), result }
   }
 
   /** Hands the mutation lease to one actor; the transfer itself is FIFO-ordered with page actions. */
@@ -423,6 +513,50 @@ export class BrowserSessionManager {
   async input(id: string, ownerKey: string, input: BrowserInput, control?: BrowserControl): Promise<BrowserSessionView> {
     this.#guard()
     const session = this.#getOwner(id, ownerKey)
+    const actor: BrowserControl = control ?? session.control
+    if (input.type === "scroll") {
+      this.#assertControl(session, control)
+      const dx = Number.isFinite(input.deltaX) ? input.deltaX : 0
+      const dy = Number.isFinite(input.deltaY) ? input.deltaY : 0
+      if (session.pendingScroll?.promise) {
+        session.pendingScroll.deltaX += dx
+        session.pendingScroll.deltaY += dy
+        return session.pendingScroll.promise
+      }
+      const bucket: { deltaX: number; deltaY: number; promise?: Promise<BrowserSessionView> } = {
+        deltaX: dx,
+        deltaY: dy,
+      }
+      session.pendingScroll = bucket
+      bucket.promise = this.#withSessionAction(session, async () => {
+        session.pendingScroll = undefined
+        this.#guard()
+        this.#assertControl(session, control)
+        if (session.status === "closed") throw new BrowserError(409, "浏览器会话正在关闭")
+        this.#touch(session)
+        session.page.notifyInteraction?.()
+        await session.page.scroll(bucket.deltaX, bucket.deltaY)
+        const metrics = await session.page.pageMetrics?.().catch(() => undefined)
+        const scrollChanged = metrics !== undefined && Math.abs(metrics.scrollY - session.scrollY) >= 4
+        if (metrics) {
+          session.scrollY = Math.max(0, Math.round(metrics.scrollY))
+          session.scrollHeight = Math.max(0, Math.round(metrics.scrollHeight))
+          session.canGoBack = Boolean(metrics.canGoBack)
+          session.canGoForward = Boolean(metrics.canGoForward)
+        }
+        if (actor === "agent") {
+          session.lastAction = describeInputTrace(actor, { type: "scroll", deltaX: bucket.deltaX, deltaY: bucket.deltaY }, {})
+        }
+        if (actor === "agent" || scrollChanged) {
+          this.#emitState(session)
+        }
+        return this.view(session)
+      })
+      return bucket.promise.finally(() => {
+        this.#triggerCapture(session)
+      })
+    }
+
     const prepared = prepareBrowserInput(input, session.viewport, {
       inboxDir: this.#inboxDir,
       outboxDir: this.#outboxDir,
@@ -435,9 +569,14 @@ export class BrowserSessionManager {
         if (session.status === "loading") throw new BrowserError(409, "浏览器页面正在加载中，请稍候")
         session.error = undefined
         this.#touch(session)
+        session.page.notifyInteraction?.()
+        const wasPassword = Boolean(session.focusedElement?.isPassword)
         const metaChanged = await executeBrowserInput(session.page, input, prepared)
+        session.lastAction = describeInputTrace(actor, input, prepared, wasPassword)
         if (metaChanged) {
-          await this.#refreshMeta(session)
+          await this.#refreshMeta(session, true)
+          this.#emitState(session)
+        } else if (actor === "agent") {
           this.#emitState(session)
         }
         session.status = "ready"
@@ -446,7 +585,7 @@ export class BrowserSessionManager {
       if (err instanceof BrowserError) throw err
       throw new BrowserError(502, `浏览器输入失败：${err instanceof Error ? err.message : String(err)}`)
     }
-    void this.#capture(session)
+    this.#triggerCapture(session)
     return this.view(session)
   }
 
@@ -503,50 +642,15 @@ export class BrowserSessionManager {
 
   async #swapContext(
     session: BrowserSession,
-    opts: { proxyUrl?: string; storageState?: unknown; profile?: string; skipUrlRestore: boolean },
+    opts: {
+      proxyUrl?: string
+      storageState?: unknown
+      profile?: string
+      viewport?: BrowserViewport
+      skipUrlRestore: boolean
+    },
   ): Promise<void> {
-    const prevTabs = session.page.tabs ? await session.page.tabs().catch(() => session.tabs) : session.tabs
-    const prevActive = session.page.activeTabIndex?.() ?? session.activeTab
-    const hadStream = (this.#listeners.get(session.id)?.size ?? 0) > 0
-
-    let replacement: BrowserPage
-    try {
-      replacement = await this.#factory.launch({
-        proxyUrl: opts.proxyUrl,
-        ...(opts.storageState !== undefined ? { storageState: opts.storageState } : {}),
-      })
-    } catch (err) {
-      throw new BrowserError(503, `切换浏览器运行上下文失败：${err instanceof Error ? err.message : String(err)}`)
-    }
-
-    this.#stopCapture(session)
-    const oldPage = session.page
-    oldPage.setObserver?.(undefined)
-    session.page = replacement
-    session.launchedProxyUrl = opts.proxyUrl
-    session.proxy = opts.proxyUrl ? maskProxyUrl(opts.proxyUrl) : undefined
-    if (opts.profile !== undefined) session.profile = opts.profile
-    this.#bindObserver(session, replacement)
-    await oldPage.close().catch(() => undefined)
-
-    if (!opts.skipUrlRestore) {
-      const urls = prevTabs.map((t) => t.url).filter((u): u is string => Boolean(u))
-      if (urls.length > 0) {
-        session.status = "loading"
-        this.#emitState(session)
-        await replacement.goto(urls[0]!).catch(() => undefined)
-        for (let i = 1; i < urls.length; i += 1) {
-          if (replacement.newTab) await replacement.newTab(urls[i]).catch(() => undefined)
-        }
-        if (replacement.selectTab && prevActive > 0 && prevActive < urls.length) {
-          await replacement.selectTab(prevActive).catch(() => undefined)
-        }
-        session.status = "ready"
-      }
-      await this.#refreshMeta(session)
-      this.#emitState(session)
-    }
-    if (hadStream) this.#startCapture(session)
+    await swapBrowserSessionContext(session, this.#factory, this.#captureHooks(), (s, p) => this.#bindObserver(s, p), opts)
   }
 
   async #syncProxyIfChanged(session: BrowserSession, skipUrlRestore: boolean): Promise<boolean> {
@@ -572,6 +676,8 @@ export class BrowserSessionManager {
     }
     session.status = "loading"
     session.error = undefined
+    session.focusedElement = undefined
+    session.lastAction = { actor: session.control, kind: "navigate", summary: `打开 ${url.slice(0, 48)}`, at: Date.now() }
     this.#touch(session)
     this.#emitState(session)
     try {
@@ -603,7 +709,7 @@ export class BrowserSessionManager {
       if (session.status === "closed") throw new BrowserError(409, "浏览器会话正在关闭")
       await this.#runLoading(session, () => action(session))
     })
-    void this.#capture(session)
+    this.#triggerCapture(session)
     return this.view(session)
   }
 
@@ -611,6 +717,7 @@ export class BrowserSessionManager {
     if (session.status === "closed") throw new BrowserError(409, "浏览器会话正在关闭")
     session.status = "loading"
     session.error = undefined
+    session.focusedElement = undefined
     this.#touch(session)
     this.#emitState(session)
     try {
@@ -627,129 +734,29 @@ export class BrowserSessionManager {
     }
   }
 
-  async #refreshMeta(session: BrowserSession): Promise<void> {
-    const rawUrl = session.page.url()
-    session.url = rawUrl && rawUrl !== "about:blank" ? rawUrl : undefined
-    const title = await session.page.title().catch(() => undefined)
-    session.title = title && title !== "about:blank" ? title : undefined
-    if (session.page.tabs) {
-      const tabs = await session.page.tabs().catch(() => undefined)
-      if (tabs && tabs.length > 0) {
-        session.tabs = tabs
-        session.activeTab = session.page.activeTabIndex?.() ?? Math.max(0, tabs.findIndex((t) => t.active))
-      }
-    } else {
-      session.tabs = [
-        {
-          index: 0,
-          ...(session.url ? { url: session.url } : {}),
-          ...(session.title ? { title: session.title } : {}),
-          active: true,
-        },
-      ]
-      session.activeTab = 0
-    }
-    session.downloads = session.page.downloads?.() ?? session.downloads
-    session.lastDialog = session.page.lastDialog?.()
-    this.#touch(session)
+  #refreshMeta = (session: BrowserSession, probeFocus = false): Promise<void> => refreshBrowserSessionMeta(session, probeFocus)
+
+  /** Captures a fallback frame only when CDP screencast is not actively pushing frames. */
+  #triggerCapture(session: BrowserSession): void {
+    if (!session.stopScreencast && !session.screencastStarting) void this.#capture(session)
   }
 
-  #emitState(session: BrowserSession): void {
-    this.#emit(session.id, { type: "state", browser: this.view(session) })
-  }
+  #emitState = (session: BrowserSession): void => this.#emit(session.id, { type: "state", browser: this.view(session) })
 
-  #emitFrameBytes(session: BrowserSession, bytes: Buffer): void {
-    if (!this.#sessions.has(session.id) || session.status === "closed") return
-    if ((this.#listeners.get(session.id)?.size ?? 0) === 0) {
-      this.#stopCapture(session)
-      return
-    }
-    const frame: BrowserFrame = {
-      seq: ++this.#sequence,
-      mime: "image/jpeg",
-      width: session.viewport.width,
-      height: session.viewport.height,
-      data: bytes.toString("base64"),
-    }
-    this.#emit(session.id, { type: "frame", frame })
-  }
+  #captureHooks = (): BrowserCaptureHooks<BrowserSession> => ({
+    isAlive: (s) => this.#sessions.has(s.id),
+    hasListeners: (s) => (this.#listeners.get(s.id)?.size ?? 0) > 0,
+    nextSeq: () => ++this.#sequence,
+    emit: (id, ev) => this.#emit(id, ev),
+    emitState: (s) => this.#emitState(s),
+    refreshMeta: (s) => this.#refreshMeta(s),
+    withSessionAction: (s, fn) => this.#withSessionAction(s, fn),
+    log: this.#log,
+  })
 
-  #startCapture(session: BrowserSession): void {
-    if (session.captureTimer || session.stopScreencast || session.screencastStarting) return
-    if (session.page.startScreencast) {
-      session.screencastStarting = true
-      void session.page
-        .startScreencast(session.fps, (bytes) => this.#emitFrameBytes(session, bytes))
-        .then((stop) => {
-          session.screencastStarting = false
-          if (!this.#sessions.has(session.id) || (this.#listeners.get(session.id)?.size ?? 0) === 0) {
-            stop()
-            return
-          }
-          session.stopScreencast = stop
-        })
-        .catch(() => {
-          session.screencastStarting = false
-          if (this.#sessions.has(session.id) && (this.#listeners.get(session.id)?.size ?? 0) > 0 && !session.captureTimer) {
-            session.captureTimer = setInterval(() => void this.#capture(session), session.frameIntervalMs)
-            session.captureTimer.unref()
-          }
-        })
-      return
-    }
-    session.captureTimer = setInterval(() => void this.#capture(session), session.frameIntervalMs)
-    session.captureTimer.unref()
-  }
-
-  #stopCapture(session: BrowserSession): void {
-    if (session.captureTimer) {
-      clearInterval(session.captureTimer)
-      session.captureTimer = undefined
-    }
-    if (session.stopScreencast) {
-      const stop = session.stopScreencast
-      session.stopScreencast = undefined
-      stop()
-    }
-  }
-
-  async #capture(session: BrowserSession): Promise<void> {
-    if (session.capturing || session.status === "closed" || session.status === "loading") return
-    const listeners = this.#listeners.get(session.id)
-    if (!listeners || listeners.size === 0) {
-      this.#stopCapture(session)
-      return
-    }
-    session.capturing = true
-    try {
-      await this.#withSessionAction(session, async () => {
-        if (!this.#sessions.has(session.id) || session.status === "closed" || session.status === "loading") return
-        if ((this.#listeners.get(session.id)?.size ?? 0) === 0) return
-        const bytes = await session.page.screenshot()
-        if (!this.#sessions.has(session.id)) return
-        if ((this.#listeners.get(session.id)?.size ?? 0) === 0) return
-        const prevUrl = session.url
-        const prevTabCount = session.tabs.length
-        const prevActive = session.activeTab
-        const prevDlCount = session.downloads.length
-        await this.#refreshMeta(session)
-        if (
-          session.url !== prevUrl ||
-          session.tabs.length !== prevTabCount ||
-          session.activeTab !== prevActive ||
-          session.downloads.length !== prevDlCount
-        ) {
-          this.#emitState(session)
-        }
-        this.#emitFrameBytes(session, bytes)
-      })
-    } catch (err) {
-      session.error = `浏览器画面捕获失败：${err instanceof Error ? err.message : String(err)}`
-      this.#log.warn(`browser frame capture failed [${session.id}]:`, session.error)
-    } finally {
-      session.capturing = false
-    }
-  }
+  #startCapture = (session: BrowserSession): void => startBrowserCapture(session, this.#captureHooks())
+  #stopCapture = (session: BrowserSession): void => stopBrowserCapture(session)
+  #capture = (session: BrowserSession): Promise<void> => captureBrowserFallbackFrame(session, this.#captureHooks())
 
   #emit(id: string, event: BrowserStreamEvent): void {
     for (const listener of this.#listeners.get(id) ?? []) {

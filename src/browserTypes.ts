@@ -1,9 +1,70 @@
 export interface BrowserViewport {
   width: number
   height: number
+  dpr?: number
+  mobile?: boolean
 }
 
 export type BrowserButton = "left" | "right" | "middle"
+
+export interface BrowserSelectOption {
+  value: string
+  label: string
+  selected: boolean
+}
+
+export interface BrowserFocusedElement {
+  tag: string
+  inputType?: string
+  label: string
+  /** Masked as empty string when `isPassword` or `isFile` is true. */
+  value: string
+  placeholder?: string
+  isEditable: boolean
+  isPassword: boolean
+  isFile: boolean
+  multiline: boolean
+  selector?: string
+  x: number
+  y: number
+  options: BrowserSelectOption[]
+}
+
+export interface BrowserActionTrace {
+  actor: BrowserControl
+  kind: string
+  summary: string
+  x?: number
+  y?: number
+  at: number
+}
+
+export interface BrowserHitTarget {
+  tag: string
+  text: string
+  href?: string
+  src?: string
+  alt?: string
+  isEditable: boolean
+  selector: string
+  x: number
+  y: number
+}
+
+export type BrowserFindAction = "find" | "next" | "prev" | "clear"
+
+export interface BrowserFindResult {
+  query: string
+  activeMatch: number
+  totalMatches: number
+}
+
+export interface BrowserPageMetrics {
+  scrollY: number
+  scrollHeight: number
+  canGoBack: boolean
+  canGoForward: boolean
+}
 
 export interface BrowserTabView {
   index: number
@@ -76,6 +137,7 @@ export interface BrowserSnapshotOptions {
 export interface BrowserLaunchOptions {
   proxyUrl?: string
   storageState?: unknown
+  viewport?: BrowserViewport
 }
 
 export interface BrowserPage {
@@ -85,6 +147,15 @@ export interface BrowserPage {
   screenshot(): Promise<Buffer>
   /** Optional Chromium CDP `Page.startScreencast` push stream (0 CPU when page is static). */
   startScreencast?(fps: number, onFrame: (jpeg: Buffer) => void): Promise<() => void>
+  /** Signals active user/agent motion so adaptive screencast can send a crisp still frame after settle. */
+  notifyInteraction?(): void
+  setViewport?(viewport: BrowserViewport): Promise<void>
+  focusedElement?(): Promise<BrowserFocusedElement | undefined>
+  fillFocused?(text: string, submit?: boolean): Promise<void>
+  selectOption?(ref: { index?: number; selector?: string; value: string }): Promise<void>
+  pageMetrics?(): Promise<BrowserPageMetrics | undefined>
+  inspectAt?(x: number, y: number): Promise<BrowserHitTarget | undefined>
+  findInPage?(query: string, action?: BrowserFindAction): Promise<BrowserFindResult>
   click(x: number, y: number, button: BrowserButton): Promise<void>
   clickElement?(ref: { index?: number; selector?: string; button?: BrowserButton }): Promise<void>
   fillElement?(ref: { index?: number; selector?: string; text: string; submit?: boolean }): Promise<void>
@@ -117,6 +188,8 @@ export type BrowserInput =
   | { type: "click"; x: number; y: number; button: BrowserButton }
   | { type: "click_ref"; index?: number; selector?: string; button: BrowserButton }
   | { type: "fill_ref"; index?: number; selector?: string; text: string; submit?: boolean }
+  | { type: "fill_focused"; text: string; submit?: boolean }
+  | { type: "select_option"; index?: number; selector?: string; value: string }
   | { type: "upload_ref"; index?: number; selector?: string; files: string[] }
   | { type: "type"; text: string }
   | { type: "key"; key: string }
@@ -145,6 +218,12 @@ export interface BrowserSessionView {
   /** Open tabs/popups in this browser context (`tabs[activeTab]` is the visible page). */
   tabs: BrowserTabView[]
   activeTab: number
+  /** Current document vertical scroll offset and total scrollable height in CSS pixels. */
+  scrollY: number
+  scrollHeight: number
+  /** Whether the active tab has back/forward navigation history entries. */
+  canGoBack: boolean
+  canGoForward: boolean
   /** Files downloaded by the browser into `data/outbox/` during this session. */
   downloads: BrowserDownloadView[]
   /** Encrypted persistent storage profile bound to this session, if any. */
@@ -153,6 +232,10 @@ export interface BrowserSessionView {
   proxy?: string
   /** Most recent JavaScript `alert`/`confirm`/`prompt` message handled on the page. */
   lastDialog?: string
+  /** Currently focused interactive form control on the active page, if any. */
+  focusedElement?: BrowserFocusedElement
+  /** Most recent user or Agent interaction trace for visual cursor/subtitle feedback. */
+  lastAction?: BrowserActionTrace
   error?: string
 }
 
@@ -184,6 +267,14 @@ const MAX_URL_LENGTH = 4_096
 /** Allows Playwright key names (Enter, Backspace, Control+a) and single printable punctuation keys. */
 export const SAFE_BROWSER_KEY_RE = /^(?:[A-Za-z0-9+_.-]{1,40}|[/:;,.?!@#%^&*()[\]{}=~`\\|-])$/
 
+const DEFAULT_SEARCH_URL_TEMPLATE = "https://www.bing.com/search?q={query}"
+
+export function buildBrowserSearchUrl(query: string, template?: string): string {
+  const tpl = (template ?? process.env.BROWSER_SEARCH_URL)?.trim() || DEFAULT_SEARCH_URL_TEMPLATE
+  const encoded = encodeURIComponent(query.trim())
+  return tpl.includes("{query}") ? tpl.replaceAll("{query}", encoded) : `${tpl}${encoded}`
+}
+
 export function normalizeBrowserUrl(rawUrl: string, allowPrivateNetwork = false): string {
   const trimmed = rawUrl.trim()
   if (!trimmed || trimmed.length > MAX_URL_LENGTH) {
@@ -192,11 +283,16 @@ export function normalizeBrowserUrl(rawUrl: string, allowPrivateNetwork = false)
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || /^(?:about|data|blob|file|javascript|mailto):/i.test(trimmed)) {
     return trimmed
   }
-  if (
-    allowPrivateNetwork &&
-    /^(?:localhost|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[::1\])(?::|\/|$)/i.test(trimmed)
-  ) {
-    return `http://${trimmed}`
+  if (/^(?:localhost|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[::1\])(?::|\/|$)/i.test(trimmed)) {
+    return `${allowPrivateNetwork ? "http" : "https"}://${trimmed}`
   }
-  return `https://${trimmed}`
+  if (
+    !/\s/.test(trimmed) &&
+    (/^[^\s/?#]+\.[a-zA-Z0-9]{1,24}(?:[:/?#]|$)/.test(trimmed) ||
+      /^\[[0-9a-fA-F:]+\](?::\d+)?(?:\/|$)/.test(trimmed) ||
+      /^[a-zA-Z0-9-]+:\d+(?:\/|$)/.test(trimmed))
+  ) {
+    return `https://${trimmed}`
+  }
+  return buildBrowserSearchUrl(trimmed)
 }

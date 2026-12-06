@@ -153,6 +153,17 @@ test("browser agent helper drives multi-tab, DOM ref actions, snapshots, and byp
       res.end(bytes)
       return
     }
+    if (path === "/api/v1/browser/b1/find" && req.method === "POST") {
+      const body = await record("find")
+      res.setHeader("content-type", "application/json")
+      res.end(
+        JSON.stringify({
+          browser: current,
+          result: { query: String(body?.query ?? ""), activeMatch: body?.action === "clear" ? 0 : 1, totalMatches: body?.action === "clear" ? 0 : 2 },
+        }),
+      )
+      return
+    }
     if (path === "/api/v1/browser/b1/close" && req.method === "POST") {
       await record("close")
       current = undefined
@@ -212,6 +223,8 @@ test("browser agent helper drives multi-tab, DOM ref actions, snapshots, and byp
       ["forward"],
       ["reload"],
       ["frame-rate", "10"],
+      ["find", "Hello", "next"],
+      ["find", "clear"],
       ["takeover"],
     ]) {
       const result = await run(...args)

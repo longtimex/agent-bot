@@ -373,6 +373,20 @@ try {
       print((await request("POST", `/browser/${session.id}/control`, { control: "agent" })).browser)
       break
     }
+    case "find": {
+      const session = await currentSession()
+      const sub = (args[0] || "").trim()
+      if (sub === "clear" && args.length === 1) {
+        print((await request("POST", `/browser/${session.id}/find`, { query: "", action: "clear" })).result)
+        break
+      }
+      const tail = args.length > 1 ? args[args.length - 1] : ""
+      const hasDir = tail === "next" || tail === "prev"
+      const query = (hasDir ? args.slice(0, -1) : args).join(" ").trim()
+      const findAction = hasDir ? tail : "find"
+      print((await request("POST", `/browser/${session.id}/find`, { query, action: findAction })).result)
+      break
+    }
     case "back":
     case "forward":
     case "reload": {
@@ -415,6 +429,7 @@ try {
           "tabs | tab new [url] | tab <index> | tab close [index]",
           "back | forward | reload",
           "frame-rate <1-10>",
+          "find <query> [next|prev] | find clear",
           "takeover",
           "screenshot",
           "close",

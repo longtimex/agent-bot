@@ -260,6 +260,10 @@ fun ChatScreen(vm: AppViewModel, onOpenDrawer: () -> Unit) {
             FreezeBanner(vm)
         }
 
+        if (!searching) {
+            BrowserMiniPipHost(vm)
+        }
+
         if (searching) {
             ChatSearchBar(
                 query = query,

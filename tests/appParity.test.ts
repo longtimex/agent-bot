@@ -247,6 +247,7 @@ test("the App's models decode exactly the fields the server sends", () => {
     ["Task", tsInterfaceFields(sources, "ApiTaskView")],
     ["TaskMedia", tsInterfaceFields(sources, "ApiTaskMediaView")],
     ["BrowserSession", tsInterfaceFields(sources, "BrowserSessionView")],
+    ["BrowserViewport", tsInterfaceFields(sources, "BrowserViewport")],
     ["BrowserTab", tsInterfaceFields(sources, "BrowserTabView")],
     ["BrowserPageMeta", tsInterfaceFields(sources, "BrowserPageMeta")],
     ["BrowserHeading", tsInterfaceFields(sources, "BrowserHeading")],
@@ -254,6 +255,11 @@ test("the App's models decode exactly the fields the server sends", () => {
     ["BrowserPageSnapshot", tsInterfaceFields(sources, "BrowserPageSnapshot")],
     ["BrowserDownload", tsInterfaceFields(sources, "BrowserDownloadView")],
     ["BrowserProfileInfo", tsInterfaceFields(sources, "BrowserProfileInfo")],
+    ["BrowserSelectOption", tsInterfaceFields(sources, "BrowserSelectOption")],
+    ["BrowserFocusedElement", tsInterfaceFields(sources, "BrowserFocusedElement")],
+    ["BrowserActionTrace", tsInterfaceFields(sources, "BrowserActionTrace")],
+    ["BrowserHitTarget", tsInterfaceFields(sources, "BrowserHitTarget")],
+    ["BrowserFindResult", tsInterfaceFields(sources, "BrowserFindResult")],
   ]
   for (const [kotlin, server] of cases) {
     const app = appModelFields(kotlin)
